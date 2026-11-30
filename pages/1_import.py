@@ -3,20 +3,38 @@ import streamlit as st
 from modules import data_loader as dl
 from utils import state, ui
 
+_CONTAINER_EXTS = dl.EXCEL | dl.SQLITE | set(dl.COMPRESSED) | {"zip"}
+
+
+@st.cache_data(max_entries=4, show_spinner=False)
+def _zip_members(content):
+    return dl.zip_members(content)
+
+
+@st.cache_data(max_entries=4, show_spinner=False)
+def _list_choices(name, content, member=None):
+    return dl.list_choices(*dl.unpack(name, content, member))
+
+
 st.title("1. Import du jeu de données")
 file = st.file_uploader("Fichier de données", help="CSV, TSV, TXT, DATA, Excel, ODS, JSON, ARFF, Parquet, "
                         "Feather, SQLite, XML, Stata, SAS — éventuellement compressé (zip, gz, bz2, xz).")
 
 if file is not None:
-    content = file.getvalue()
+    st.session_state.last_upload = (file.name, file.getvalue())
+
+upload = st.session_state.get("last_upload")
+if upload is not None:
+    name, content = upload
+    if file is None:
+        st.caption(f"Fichier en mémoire : **{name}** — importez un autre fichier ci-dessus pour le remplacer.")
     options = {}
     try:
-        name = file.name
         with st.expander("Options de lecture (détection automatique par défaut)"):
             if dl.extension(name) == "zip":
-                options["member"] = st.selectbox("Fichier dans l'archive", dl.zip_members(content))
-            choices = dl.list_choices(name, content) if dl.extension(name) != "zip" else \
-                dl.list_choices(*dl.unpack(name, content, options["member"]))
+                options["member"] = st.selectbox("Fichier dans l'archive", _zip_members(content))
+            choices = _list_choices(name, content, options.get("member")) \
+                if dl.extension(name) in _CONTAINER_EXTS else []
             if choices:
                 options["choice"] = st.selectbox("Feuille / table", choices)
             left, middle, right = st.columns(3)

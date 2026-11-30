@@ -3,8 +3,11 @@
 Ratio de gain, divisions multiples pour les variables nominales, seuils binaires pour les
 variables continues, valeurs manquantes réparties par poids et élagage pessimiste.
 """
+import math
+
 import numpy as np
 import pandas as pd
+from scipy.special import xlogy
 from scipy.stats import beta
 from sklearn.base import BaseEstimator, ClassifierMixin
 
@@ -12,6 +15,7 @@ from modules.algorithms.base import CLASSIFICATION, Algorithm, importance_table
 from modules.algorithms.params import Param
 
 EPS = 1e-9
+LN2 = math.log(2.0)
 
 
 def entropy(counts):
@@ -20,6 +24,20 @@ def entropy(counts):
     total = counts.sum(axis=-1, keepdims=True)
     p = counts / np.where(total > 0, total, 1)
     return -(p * np.log2(np.where(p > 0, p, 1))).sum(axis=-1)
+
+
+def _binary_entropy(a, b):
+    """Entropie de Shannon (en bits) pour une partition à deux branches."""
+    s = a + b
+    if s <= 0:
+        return 0.0
+    pa, pb = a / s, b / s
+    res = 0.0
+    if pa > 0:
+        res -= pa * math.log2(pa)
+    if pb > 0:
+        res -= pb * math.log2(pb)
+    return res
 
 
 class Node:
@@ -50,15 +68,42 @@ class C45Classifier(ClassifierMixin, BaseEstimator):
         self.columns_ = list(X.columns)
         self.categories_ = {}
         data = []
+        bin_cols, bin_uniq, bin_orig = [], [], []
+        cont_cols, cont_orig = [], []
+        other_indices = []
         for j, column in enumerate(self.columns_):
             if pd.api.types.is_numeric_dtype(X[column]):
-                data.append(X[column].to_numpy(dtype=float))
+                col = X[column].to_numpy(dtype=float, na_value=np.nan)
+                data.append(col)
+                if not np.isnan(col).any():
+                    if len(col) >= 2 and col.min() < col.max():
+                        uniq, inv = np.unique(col, return_inverse=True)
+                        if len(uniq) <= 512:
+                            bin_cols.append(inv.astype(np.int16, copy=False))
+                            bin_uniq.append(uniq)
+                            bin_orig.append(j)
+                        else:
+                            cont_cols.append(col)
+                            cont_orig.append(j)
+                else:
+                    other_indices.append(j)
             else:
                 categories = pd.Index(X[column].dropna().unique()).sort_values()
                 self.categories_[j] = categories
                 data.append(categories.get_indexer(X[column]))
+                other_indices.append(j)
+
+        state = {
+            "bin_mat": np.column_stack(bin_cols) if bin_cols else None,
+            "bin_uniq": bin_uniq,
+            "bin_orig": np.array(bin_orig, dtype=np.intp),
+            "cont_mat": np.column_stack(cont_cols) if cont_cols else None,
+            "cont_orig": np.array(cont_orig, dtype=np.intp),
+            "other_idx": other_indices,
+        }
         index = np.arange(len(y_codes))
-        self.tree_ = self._grow(data, y_codes, index, np.ones(len(index)), 0, frozenset())
+        self.tree_ = self._grow(data, y_codes, index, np.ones(len(index)), 0, frozenset(),
+                                state=state, unit_weights=True)
         if self.prune:
             self._prune(self.tree_)
         importance = np.zeros(len(self.columns_))
@@ -69,20 +114,195 @@ class C45Classifier(ClassifierMixin, BaseEstimator):
         self.feature_importances_ = importance / total if total > 0 else importance
         return self
 
-    def _grow(self, data, y, index, weights, depth, used):
+    def _best_continuous_candidates(
+        self, n_groups, g_idx, left_v, right_v, nl_v, nr_v, distinct,
+        total, node_entropy, feat_indices, threshold_fn,
+    ):
+        """Sélectionne la meilleure coupure par attribut dans un lot continu."""
+        score = (
+            nl_v * np.log(nl_v) - xlogy(left_v, left_v).sum(axis=1)
+            + nr_v * np.log(nr_v) - xlogy(right_v, right_v).sum(axis=1)
+        )
+        best_score = np.full(n_groups, np.inf)
+        np.minimum.at(best_score, g_idx, score)
+        best_pos = np.full(n_groups, -1, dtype=np.intp)
+        matches = np.flatnonzero(score == best_score[g_idx])
+        # Parcours inversé pour retenir la première coupure en cas d'égalité.
+        best_pos[g_idx[matches[::-1]]] = matches[::-1]
+        out = []
+        for g in range(n_groups):
+            pos = int(best_pos[g])
+            if pos < 0:
+                continue
+            d = int(distinct[g])
+            if d <= 0:
+                continue
+            cond = float(score[pos]) / (total * LN2)
+            gain = (node_entropy - cond) - math.log2(d) / total
+            if gain <= EPS:
+                continue
+            si = _binary_entropy(float(nl_v[pos]), float(nr_v[pos]))
+            if si <= EPS:
+                continue
+            out.append((gain, gain / si, threshold_fn(g, pos), int(feat_indices[g])))
+        return out
+
+    def _eval_bin_batch(self, C_sub, uniq_list, feat_indices, y_node, weights, unit_weights, total, node_entropy):
+        """Évalue un lot d'attributs numériques à faible cardinalité sans tri."""
+        N, B = C_sub.shape
         k = len(self.classes_)
-        node = Node(np.bincount(y[index], weights=weights, minlength=k))
-        total = node.counts.sum()
+        U_max = int(C_sub.max()) + 1
+        stride = U_max * k
+        offsets = (np.arange(B, dtype=np.intp) * stride)[None, :]
+        flat_idx = (C_sub.astype(np.intp) * k + y_node[:, None] + offsets).ravel()
+        if unit_weights:
+            hist = np.bincount(flat_idx, minlength=B * stride).reshape(B, U_max, k).astype(float)
+        else:
+            w_rep = np.broadcast_to(weights[:, None], (N, B)).ravel()
+            hist = np.bincount(flat_idx, weights=w_rep, minlength=B * stride).reshape(B, U_max, k)
+        row_sums = hist.sum(axis=2)
+        present = row_sums > 0
+        distinct = present.sum(axis=1) - 1
+        cum = np.cumsum(hist[:, :-1, :], axis=1)
+        total_counts = cum[:, -1, :] + hist[:, -1, :]
+        n_left = np.cumsum(row_sums[:, :-1], axis=1)
+        n_right = row_sums.sum(axis=1, keepdims=True) - n_left
+        valid = (
+            present[:, :-1]
+            & (n_left > EPS)
+            & (n_right > EPS)
+            & (n_left >= self.min_samples_leaf - EPS)
+            & (n_right >= self.min_samples_leaf - EPS)
+        )
+        b_idx, u_idx = np.nonzero(valid)
+        if len(b_idx) == 0:
+            return []
+        left_v = cum[b_idx, u_idx]
+        right_v = np.maximum(total_counts[b_idx] - left_v, 0.0)
+
+        def get_threshold(b, pos):
+            u_left = int(u_idx[pos])
+            u_right = u_left + 1 + int(np.argmax(present[b, u_left + 1:]))
+            u = uniq_list[b]
+            return float((u[u_left] + u[u_right]) * 0.5)
+
+        return self._best_continuous_candidates(
+            B, b_idx, left_v, right_v, n_left[b_idx, u_idx], n_right[b_idx, u_idx],
+            distinct, total, node_entropy, feat_indices, get_threshold,
+        )
+
+    def _eval_cont_batch(self, X_sub, feat_indices, y_node, weights, unit_weights, total, node_entropy, uniq_list=None):
+        """Évalue un lot d'attributs continus par tri vectorisé."""
+        N, M = X_sub.shape
+        k = len(self.classes_)
+        order = np.argsort(X_sub, axis=0)
+        xs = np.take_along_axis(X_sub, order, axis=0)
+        cuts = xs[:-1] < xs[1:]
+        distinct = cuts.sum(axis=0)
+        ys = y_node[order]
+        cum = np.zeros((N, M, k), dtype=float)
+        cum[np.arange(N)[:, None], np.arange(M)[None, :], ys] = 1.0 if unit_weights else weights[order]
+        np.cumsum(cum, axis=0, out=cum)
+        total_counts = cum[-1]
+        if unit_weights:
+            n_left_col = np.arange(1, N, dtype=float)
+            valid_rows = (n_left_col >= self.min_samples_leaf - EPS) & ((total - n_left_col) >= self.min_samples_leaf - EPS)
+            if not valid_rows.any():
+                return []
+            r_idx, c_idx = np.nonzero(cuts & valid_rows[:, None])
+            if len(r_idx) == 0:
+                return []
+            nl_v = (r_idx + 1).astype(float)
+            nr_v = total - nl_v
+        else:
+            n_left = cum[:-1].sum(axis=2)
+            n_right = total_counts.sum(axis=1)[None, :] - n_left
+            r_idx, c_idx = np.nonzero(cuts & (n_left >= self.min_samples_leaf - EPS) & (n_right >= self.min_samples_leaf - EPS))
+            if len(r_idx) == 0:
+                return []
+            nl_v = n_left[r_idx, c_idx]
+            nr_v = n_right[r_idx, c_idx]
+        left_v = cum[r_idx, c_idx]
+        right_v = np.maximum(total_counts[c_idx] - left_v, 0.0)
+
+        def get_threshold(m, pos):
+            r = int(r_idx[pos])
+            if uniq_list is None:
+                return float((xs[r, m] + xs[r + 1, m]) * 0.5)
+            u = uniq_list[m]
+            return float((u[xs[r, m]] + u[xs[r + 1, m]]) * 0.5)
+
+        return self._best_continuous_candidates(
+            M, c_idx, left_v, right_v, nl_v, nr_v, distinct,
+            total, node_entropy, feat_indices, get_threshold,
+        )
+
+    def _grow(self, data, y, index, weights, depth, used, state=None, unit_weights=False):
+        k = len(self.classes_)
+        y_node = y[index]
+        counts = (np.bincount(y_node, minlength=k).astype(float) if unit_weights
+                  else np.bincount(y_node, weights=weights, minlength=k))
+        node = Node(counts)
+        total = float(node.counts.sum())
         if (depth >= self.max_depth or total < 2 * self.min_samples_leaf - EPS
                 or node.counts.max() >= total - EPS):
             return node
+        node_entropy = float(entropy(node.counts))
         candidates = []
-        for j in range(len(data)):
-            if j in used:
-                continue
-            candidate = self._evaluate(data[j][index], y[index], weights, total, j in self.categories_)
-            if candidate:
-                candidates.append((*candidate, j))
+
+        if state is None:
+            for j in range(len(data)):
+                if j in used:
+                    continue
+                candidate = self._evaluate(data[j][index], y_node, weights, total, j in self.categories_, node_entropy)
+                if candidate:
+                    candidates.append((*candidate, j))
+        else:
+            bin_mat = state["bin_mat"]
+            if bin_mat is not None and len(index) >= 2 * self.min_samples_leaf:
+                C_node = bin_mat[index] if len(index) < len(y) else bin_mat
+                non_const = np.flatnonzero(C_node.min(axis=0) < C_node.max(axis=0))
+                if len(non_const):
+                    bin_orig, bin_uniq = state["bin_orig"], state["bin_uniq"]
+                    if len(index) >= 512:
+                        batch = max(1, min(len(non_const), 2_000_000 // max(len(index), 1)))
+                        for start in range(0, len(non_const), batch):
+                            sel = non_const[start:start + batch]
+                            candidates.extend(self._eval_bin_batch(
+                                C_node[:, sel], [bin_uniq[s] for s in sel], bin_orig[sel],
+                                y_node, weights, unit_weights, total, node_entropy,
+                            ))
+                    else:
+                        batch = max(1, min(len(non_const), 4_000_000 // max(len(index) * k, 1)))
+                        for start in range(0, len(non_const), batch):
+                            sel = non_const[start:start + batch]
+                            candidates.extend(self._eval_cont_batch(
+                                C_node[:, sel], bin_orig[sel], y_node, weights, unit_weights,
+                                total, node_entropy, [bin_uniq[s] for s in sel],
+                            ))
+                del C_node
+
+            cont_mat = state["cont_mat"]
+            if cont_mat is not None and len(index) >= 2 * self.min_samples_leaf:
+                X_node = cont_mat[index] if len(index) < len(y) else cont_mat
+                non_const = np.flatnonzero(X_node.min(axis=0) < X_node.max(axis=0))
+                if len(non_const):
+                    cont_orig = state["cont_orig"]
+                    batch = max(1, min(len(non_const), 4_000_000 // max(len(index) * k, 1)))
+                    for start in range(0, len(non_const), batch):
+                        sel = non_const[start:start + batch]
+                        candidates.extend(self._eval_cont_batch(
+                            X_node[:, sel], cont_orig[sel], y_node, weights, unit_weights, total, node_entropy,
+                        ))
+                del X_node
+
+            for j in state["other_idx"]:
+                if j in used:
+                    continue
+                candidate = self._evaluate(data[j][index], y_node, weights, total, j in self.categories_, node_entropy)
+                if candidate:
+                    candidates.append((*candidate, j))
+
         if not candidates:
             return node
         # Règle C4.5 : meilleur ratio de gain parmi les attributs au gain au moins moyen.
@@ -92,32 +312,62 @@ class C45Classifier(ClassifierMixin, BaseEstimator):
         x = data[j][index]
         categorical = j in self.categories_
         missing = x < 0 if categorical else np.isnan(x)
-        if categorical:
-            masks = [(v, (x == v) & ~missing) for v in np.unique(x[~missing])]
+        has_missing = bool(missing.any())
+        if has_missing:
+            not_missing = ~missing
+            if categorical:
+                masks = [(v, (x == v) & not_missing) for v in np.unique(x[not_missing])]
+            else:
+                masks = [("<=", (x <= threshold) & not_missing), (">", (x > threshold) & not_missing)]
+            known = float(weights[not_missing].sum())
         else:
-            masks = [("<=", (x <= threshold) & ~missing), (">", (x > threshold) & ~missing)]
-        known = weights[~missing].sum()
+            if categorical:
+                masks = [(v, x == v) for v in np.unique(x)]
+            else:
+                masks = [("<=", x <= threshold), (">", x > threshold)]
+            known = total
         node.feature, node.threshold, node.gain, node.ratio = j, threshold, gain, ratio
         child_used = used | {j} if categorical else used
         for value, mask in masks:
-            fraction = weights[mask].sum() / known
-            child_index = np.concatenate([index[mask], index[missing]])
-            child_weights = np.concatenate([weights[mask], weights[missing] * fraction])
+            w_mask = weights[mask]
+            fraction = float(w_mask.sum() / known)
             node.fractions.append(fraction)
-            node.branches.append((value, self._grow(data, y, child_index, child_weights, depth + 1, child_used)))
+            if has_missing:
+                miss_weights = weights[missing] * fraction
+                keep_miss = miss_weights > 1e-6
+                if keep_miss.any():
+                    child_index = np.concatenate([index[mask], index[missing][keep_miss]])
+                    child_weights = np.concatenate([w_mask, miss_weights[keep_miss]])
+                else:
+                    child_index, child_weights = index[mask], w_mask
+                child_unit = False
+            else:
+                child_index, child_weights = index[mask], w_mask
+                child_unit = unit_weights
+            node.branches.append((value, self._grow(
+                data, y, child_index, child_weights, depth + 1, child_used,
+                state=state, unit_weights=child_unit,
+            )))
         return node
 
-    def _evaluate(self, x, y, weights, total, categorical):
+    def _evaluate(self, x, y, weights, total, categorical, node_entropy=None):
         """Retourne (gain, ratio de gain, seuil) pour un attribut, ou None s'il est inutilisable."""
         k = len(self.classes_)
         known = x >= 0 if categorical else ~np.isnan(x)
-        x, y, w = x[known], y[known], weights[known]
-        known_total = w.sum()
-        if known_total < 2 * self.min_samples_leaf - EPS:
-            return None
-        missing = max(total - known_total, 0.0)
-        base = entropy(np.bincount(y, weights=w, minlength=k))
-        fraction = known_total / total
+        if known.all():
+            w = weights
+            known_total = total
+            missing = 0.0
+            base = node_entropy if node_entropy is not None else float(entropy(np.bincount(y, weights=w, minlength=k)))
+            fraction = 1.0
+        else:
+            x, y, w = x[known], y[known], weights[known]
+            known_total = float(w.sum())
+            if known_total < 2 * self.min_samples_leaf - EPS:
+                return None
+            missing = max(total - known_total, 0.0)
+            base = float(entropy(np.bincount(y, weights=w, minlength=k)))
+            fraction = known_total / total
         if categorical:
             values, inverse = np.unique(x, return_inverse=True)
             if len(values) < 2:
@@ -129,29 +379,47 @@ class C45Classifier(ClassifierMixin, BaseEstimator):
             gain = fraction * (base - (sizes / known_total * entropy(table)).sum())
             threshold = None
         else:
-            order = np.argsort(x, kind="stable")
-            x, y, w = x[order], y[order], w[order]
-            cumulative = np.zeros((len(x), k))
-            cumulative[np.arange(len(x)), y] = w
-            np.cumsum(cumulative, axis=0, out=cumulative)
-            cuts = np.flatnonzero(x[:-1] < x[1:])
-            if len(cuts) == 0:
+            if len(x) < 2 or x.min() == x.max():
                 return None
+            order = np.argsort(x)
+            xs, ys, ws = x[order], y[order], w[order]
+            cuts = np.flatnonzero(xs[:-1] < xs[1:])
             distinct = len(cuts)
-            left = cumulative[cuts]
-            right = cumulative[-1] - left
-            n_left, n_right = left.sum(axis=1), right.sum(axis=1)
+            if distinct == 0:
+                return None
+            if distinct < len(xs) // 2:
+                U = distinct + 1
+                group = np.zeros(len(xs), dtype=np.intp)
+                group[cuts + 1] = 1
+                np.cumsum(group, out=group)
+                counts = np.bincount(group * k + ys, weights=ws, minlength=U * k).reshape(U, k)
+                left = np.cumsum(counts[:-1], axis=0)
+                total_counts = left[-1] + counts[-1]
+            else:
+                cumulative = np.zeros((len(xs), k))
+                cumulative[np.arange(len(xs)), ys] = ws
+                np.cumsum(cumulative, axis=0, out=cumulative)
+                left = cumulative[cuts]
+                total_counts = cumulative[-1]
+            n_left = left.sum(axis=1)
+            n_right = total_counts.sum() - n_left
             valid = (n_left >= self.min_samples_leaf - EPS) & (n_right >= self.min_samples_leaf - EPS)
             if not valid.any():
                 return None
-            conditional = (n_left * entropy(left) + n_right * entropy(right)) / known_total
-            conditional[~valid] = np.inf
-            best = int(np.argmin(conditional))
-            # Correction MDL de C4.5 (release 8) pour les attributs continus.
-            gain = fraction * (base - conditional[best]) - np.log2(distinct) / total
-            threshold = (x[cuts[best]] + x[cuts[best] + 1]) / 2
-            sizes = np.array([n_left[best], n_right[best]])
-        split_info = entropy(np.append(sizes, missing))
+            left_v = left[valid]
+            right_v = np.maximum(total_counts - left_v, 0.0)
+            nl_v, nr_v = n_left[valid], n_right[valid]
+            score = (
+                nl_v * np.log(nl_v) - xlogy(left_v, left_v).sum(axis=1)
+                + nr_v * np.log(nr_v) - xlogy(right_v, right_v).sum(axis=1)
+            )
+            best_v = int(np.argmin(score))
+            best_cut = int(cuts[valid][best_v])
+            conditional_best = float(score[best_v]) / (known_total * LN2)
+            gain = fraction * (base - conditional_best) - math.log2(distinct) / total
+            threshold = float((xs[best_cut] + xs[best_cut + 1]) * 0.5)
+            sizes = np.array([nl_v[best_v], nr_v[best_v]])
+        split_info = entropy(np.append(sizes, missing)) if missing > 0 else _binary_entropy(sizes[0], sizes[1]) if not categorical else entropy(sizes)
         if gain <= EPS or split_info <= EPS:
             return None
         return float(gain), float(gain / split_info), threshold
@@ -182,10 +450,15 @@ class C45Classifier(ClassifierMixin, BaseEstimator):
             if j in self.categories_:
                 data.append(self.categories_[j].get_indexer(X[column]))
             else:
-                data.append(X[column].to_numpy(dtype=float))
+                data.append(X[column].to_numpy(dtype=float, na_value=np.nan))
         output = np.zeros((len(X), len(self.classes_)))
         self._route(self.tree_, data, np.arange(len(X)), np.ones(len(X)), output)
-        return output / output.sum(axis=1, keepdims=True)
+        row_sums = output.sum(axis=1, keepdims=True)
+        empty = row_sums[:, 0] <= 0
+        if empty.any():
+            output[empty] = self.tree_.counts / self.tree_.counts.sum()
+            row_sums[empty] = 1.0
+        return output / row_sums
 
     def _route(self, node, data, index, weights, output):
         if len(index) == 0:
@@ -199,9 +472,21 @@ class C45Classifier(ClassifierMixin, BaseEstimator):
         else:
             masks = [x <= node.threshold, x > node.threshold]
         unmatched = ~np.logical_or.reduce(masks)  # valeur manquante ou modalité inconnue
+        has_unmatched = bool(unmatched.any())
+        if has_unmatched:
+            unmatched_idx = index[unmatched]
+            unmatched_w = weights[unmatched]
         for mask, fraction, (_, child) in zip(masks, node.fractions, node.branches):
-            child_index = np.concatenate([index[mask], index[unmatched]])
-            child_weights = np.concatenate([weights[mask], weights[unmatched] * fraction])
+            if has_unmatched:
+                miss_w = unmatched_w * fraction
+                keep = miss_w > 1e-6
+                if keep.any():
+                    child_index = np.concatenate([index[mask], unmatched_idx[keep]])
+                    child_weights = np.concatenate([weights[mask], miss_w[keep]])
+                else:
+                    child_index, child_weights = index[mask], weights[mask]
+            else:
+                child_index, child_weights = index[mask], weights[mask]
             self._route(child, data, child_index, child_weights, output)
 
     def predict(self, X):

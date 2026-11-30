@@ -7,6 +7,7 @@ import io
 import json
 import lzma
 import os
+import re
 import sqlite3
 import tempfile
 import zipfile
@@ -130,7 +131,7 @@ def _is_number(token):
 def _detect_decimal(lines, sep):
     if sep == ",":
         return "."
-    tokens = [t.strip() for line in lines[1:] for t in _split(line, sep)]
+    tokens = [t.strip() for line in (lines[1:] or lines) for t in _split(line, sep)]
     commas = sum(1 for t in tokens if t.count(",") == 1 and _is_number(t))
     dots = sum(1 for t in tokens if t.count(".") == 1 and _is_number(t))
     return "," if commas > dots else "."
@@ -164,6 +165,59 @@ def read_delimited(data, sep=None, encoding=None, header=None, nrows=None):
     return df, notes
 
 
+def _parse_arff_attribute(line):
+    rest = line[len("@attribute"):].strip()
+    if not rest:
+        return None
+    if rest[0] in ("'", '"'):
+        end = rest.find(rest[0], 1)
+        name, kind = (rest[1:end], rest[end + 1:].strip()) if end != -1 else (rest[1:], "")
+    else:
+        parts = rest.split(None, 1)
+        if len(parts) == 2:
+            name, kind = parts
+        elif "{" in rest:
+            idx = rest.index("{")
+            name, kind = rest[:idx].strip(), rest[idx:]
+        else:
+            name, kind = rest, ""
+    kind_token = kind.strip().lower().split()[0] if kind.strip() else ""
+    return name, kind_token
+
+
+def _detect_arff_quotechar(rows, n_cols):
+    """Choisit ' ou \" selon les délimiteurs réels de champs, sans piéger les apostrophes internes."""
+    sample = [r for r in rows[:500] if "'" in r][:50] or [r for r in rows if "'" in r][:50]
+    if not sample:
+        return '"'
+    best_q, best_score = '"', (-1, -len(sample) * n_cols)
+    for q in ('"', "'"):
+        other = "'" if q == '"' else '"'
+        parsed = list(csv.reader(sample, quotechar=q, skipinitialspace=True))
+        valid = [r for r in parsed if len(r) == n_cols]
+        leftover = sum(1 for r in valid for v in r
+                       if (s := v.strip()) and len(s) >= 2 and s[0] == other and s[-1] == other)
+        score = (len(valid), -leftover)
+        if score > best_score:
+            best_q, best_score = q, score
+    return best_q
+
+
+def _clean_text_series(s):
+    """Nettoie une colonne textuelle/objet et unifie les marqueurs de vide."""
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        s = s.astype(object)
+    if isinstance(s.dtype, pd.StringDtype):
+        s = s.str.strip()
+        return s.mask(s.isin(NA_TOKENS), np.nan)
+    if s.dtype == object or pd.api.types.is_string_dtype(s):
+        s = s.astype(object).map(
+            lambda v: str(v) if isinstance(v, (list, dict, set, tuple, bytes)) else
+            (v.strip() if isinstance(v, str) else v))
+        return s.mask(s.isin(NA_TOKENS), np.nan).infer_objects()
+    return s
+
+
 def read_arff(data):
     text = data.decode(detect_encoding(data), errors="replace")
     names, types, rows, in_data = [], [], [], False
@@ -175,24 +229,38 @@ def read_arff(data):
             if line.startswith("{"):
                 raise ValueError("Le format ARFF creux (sparse) n'est pas pris en charge.")
             rows.append(line)
-        elif line.lower().startswith("@attribute"):
-            rest = line[len("@attribute"):].strip()
-            if rest[0] in "'\"":
-                end = rest.index(rest[0], 1)
-                name, kind = rest[1:end], rest[end + 1:].strip()
-            else:
-                name, kind = rest.split(None, 1)
-            names.append(name)
-            types.append(kind.strip().lower())
-        elif line.lower().startswith("@data"):
+        elif re.match(r"^@attribute(?:\s+|$)", line, re.I):
+            parsed_attr = _parse_arff_attribute(line)
+            if parsed_attr is not None:
+                names.append(parsed_attr[0])
+                types.append(parsed_attr[1])
+        elif re.match(r"^@data(?:\s|%|$)", line, re.I):
             in_data = True
-    quote = "'" if any("'" in r for r in rows[:100]) else '"'
-    parsed = list(csv.reader(rows, quotechar=quote, skipinitialspace=True))
-    df = pd.DataFrame([r for r in parsed if len(r) == len(names)], columns=names)
-    df = df.apply(lambda s: s.str.strip()).replace(NA_TOKENS, np.nan)
-    for name, kind in zip(names, types):
-        if kind in ("numeric", "real", "integer"):
-            df[name] = pd.to_numeric(df[name], errors="coerce")
+    if not names:
+        return pd.DataFrame()
+    if not rows:
+        return pd.DataFrame(columns=names)
+    body = "\n".join(rows)
+    quote = _detect_arff_quotechar(rows, len(names)) if "'" in body else '"'
+    numeric_mask = [k in ("numeric", "real", "integer") for k in types]
+    str_dtypes = {i: str for i, is_num in enumerate(numeric_mask) if not is_num}
+    try:
+        df = pd.read_csv(
+            io.StringIO(body), header=None, names=list(range(len(names))),
+            na_values=NA_TOKENS, skipinitialspace=True, quotechar=quote,
+            dtype=str_dtypes or None, on_bad_lines="skip", low_memory=False,
+        )
+    except pd.errors.ParserError:
+        parsed = list(csv.reader(rows, quotechar=quote, skipinitialspace=True))
+        df = pd.DataFrame([r for r in parsed if len(r) == len(names)], columns=list(range(len(names))))
+    for i, is_num in enumerate(numeric_mask):
+        s = df[i]
+        if is_num:
+            if not pd.api.types.is_numeric_dtype(s):
+                df[i] = pd.to_numeric(s, errors="coerce")
+        else:
+            df[i] = _clean_text_series(s)
+    df.columns = names
     return df
 
 
@@ -230,16 +298,17 @@ def tidy(df):
     df.columns = names
     for column in df.columns:
         s = df[column]
-        if isinstance(s.dtype, pd.CategoricalDtype):
-            s = s.astype(object)
-        if s.dtype == object or pd.api.types.is_string_dtype(s):
-            s = s.astype(object).map(
-                lambda v: str(v) if isinstance(v, (list, dict, set, tuple, bytes)) else
-                (v.strip() if isinstance(v, str) else v))
-            s = s.mask(s.isin(NA_TOKENS), np.nan).infer_objects()
-        df[column] = s
+        if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+            continue
+        cleaned = _clean_text_series(s)
+        if cleaned is not s:
+            df[column] = cleaned
     empty = [c for c in df.columns if c.startswith("Unnamed") and df[c].isna().all()]
-    return df.drop(columns=empty).reset_index(drop=True)
+    if empty:
+        df = df.drop(columns=empty)
+    if not isinstance(df.index, pd.RangeIndex) or df.index.start != 0 or df.index.step != 1:
+        df = df.reset_index(drop=True)
+    return df
 
 
 def load_dataset(name, data, sep=None, encoding=None, header=None, nrows=None, choice=None, member=None):
@@ -253,7 +322,12 @@ def load_dataset(name, data, sep=None, encoding=None, header=None, nrows=None, c
         if header is False:
             df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
     elif ext in SQLITE:
-        table = (choice or list_choices(name, data)[0]).replace('"', '""')
+        if not choice:
+            choices = list_choices(name, data)
+            if not choices:
+                raise ValueError("La base SQLite ne contient aucune table ni vue.")
+            choice = choices[0]
+        table = choice.replace('"', '""')
         limit = f" LIMIT {int(nrows)}" if nrows else ""
         df = _with_sqlite(data, lambda con: pd.read_sql(f'SELECT * FROM "{table}"{limit}', con))
     elif ext in ("json", "jsonl", "ndjson"):
@@ -268,9 +342,13 @@ def load_dataset(name, data, sep=None, encoding=None, header=None, nrows=None, c
         df = pd.read_stata(io.BytesIO(data))
     elif ext in ("sas7bdat", "xpt"):
         df = pd.read_sas(io.BytesIO(data), format="sas7bdat" if ext == "sas7bdat" else "xport",
-                         encoding="latin-1")
+                         encoding=encoding or "latin-1")
     elif ext == "xml":
-        df = pd.read_xml(io.BytesIO(data))
+        xml_opts = {"encoding": encoding} if encoding else {}
+        try:
+            df = pd.read_xml(io.BytesIO(data), **xml_opts)
+        except LookupError:
+            df = pd.read_xml(io.BytesIO(data), parser="etree", **xml_opts)
     else:  # csv, tsv, txt, data et toute autre extension : fichier texte délimité
         if b"\x00" in data[:4096] and not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             raise ValueError(f"Format « .{ext} » non pris en charge : ce n'est pas un tableau de données.")

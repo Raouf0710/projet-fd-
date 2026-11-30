@@ -6,10 +6,13 @@ from modules import preprocessing as pp
 
 
 def show_messages():
-    # Le conteneur existe toujours : la page ne « saute » pas quand un message disparaît.
+    # Les succès et infos passent en toast pour éviter les sauts de page ; erreurs et alertes restent visibles.
     box = st.container()
     for kind, message in st.session_state.flash:
-        getattr(box, kind)(message)
+        if kind in ("success", "info"):
+            st.toast(message, icon="✅" if kind == "success" else "ℹ️")
+        else:
+            getattr(box, kind)(message)
     st.session_state.flash = []
 
 

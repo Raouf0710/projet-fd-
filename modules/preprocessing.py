@@ -136,6 +136,8 @@ def row_mask(df, step):
     values = da.to_number(s)
     if pd.notna(number) and values.notna().any():
         matched = compare(values, number) & values.notna()
+        if condition == "!=":
+            matched = matched | (s.notna() & values.isna())
     elif condition in ("==", "!="):
         matched = compare(as_text(s), value) & s.notna()
     else:
@@ -143,10 +145,9 @@ def row_mask(df, step):
     return ~matched.astype(bool)
 
 
-def fit_step(df, step):
-    """Apprend les paramètres d'une transformation de colonne."""
+def _fit_series(s, step):
+    """Apprend les paramètres d'une transformation sur une série."""
     op, column, params = step["op"], step["column"], step["params"]
-    s = df[column]
     if op in ("impute_mean", "impute_median"):
         values = _numbers(s, True)
         return {"fill": values.mean() if op == "impute_mean" else values.median(), "numeric": True}
@@ -205,6 +206,8 @@ def fit_step(df, step):
         return state
     if op in ("label_encode", "onehot", "binary_encode", "ordinal_encode", "frequency_encode"):
         text = as_text(s).dropna()
+        if text.empty:
+            raise ValueError(f"« {column} » ne contient aucune modalité non manquante.")
         categories = sorted(text.unique(), key=_natural_key)
         if op == "onehot" and len(categories) > 100:
             raise ValueError(f"{len(categories)} modalités : trop pour un One-Hot (maximum 100). "
@@ -221,6 +224,11 @@ def fit_step(df, step):
     return {}
 
 
+def fit_step(df, step):
+    """Apprend les paramètres d'une transformation de colonne."""
+    return _fit_series(df[step["column"]], step)
+
+
 def _natural_key(value):
     try:
         return (0, float(value), value)
@@ -229,85 +237,151 @@ def _natural_key(value):
 
 
 def _bin_codes(values, edges):
-    return np.clip(np.searchsorted(edges, values, side="left") - 1, 0, len(edges) - 2)
+    return np.clip(np.searchsorted(edges, values, side="right") - 1, 0, len(edges) - 2)
+
+
+_DATE_PARTS = ("annee", "mois", "jour", "jour_semaine")
+
+
+def _date_part_names(existing_columns, column, prefix=None):
+    """Construit 4 noms de colonnes sans collision pour la décomposition de dates."""
+    base = prefix or column
+    existing = set(existing_columns) - {column}
+    names = []
+    for part in _DATE_PARTS:
+        candidate = f"{base}_{part}"
+        n = 2
+        while candidate in existing or candidate in names:
+            candidate = f"{base}_{part}_{n}"
+            n += 1
+        names.append(candidate)
+    return tuple(names)
+
+
+def _unique_date_prefix(existing_columns, column):
+    existing = set(existing_columns) - {column}
+    prefix, n = f"{column}_dt", 2
+    while any(f"{prefix}_{part}" in existing for part in _DATE_PARTS):
+        prefix = f"{column}_dt{n}"
+        n += 1
+    return prefix
+
+
+def _replace_cols(cols, column, new_columns):
+    """Remplace une colonne par une ou plusieurs colonnes dans un dictionnaire ordonné."""
+    clash = [c for c in new_columns if c in cols and c != column]
+    if clash:
+        raise ValueError(f"La colonne « {clash[0]} » existe déjà.")
+    rebuilt = {}
+    for name, series in cols.items():
+        if name == column:
+            for new_name, new_series in new_columns.items():
+                rebuilt[new_name] = new_series if new_series.name == new_name else new_series.rename(new_name)
+        else:
+            rebuilt[name] = series
+    return rebuilt
 
 
 def _replace(df, column, new_columns):
     """Remplace une colonne par une ou plusieurs colonnes, à la même position."""
-    position = df.columns.get_loc(column)
-    clash = [c for c in new_columns if c in df.columns and c != column]
-    if clash:
-        raise ValueError(f"La colonne « {clash[0]} » existe déjà.")
-    added = pd.DataFrame(new_columns, index=df.index)
-    return pd.concat([df.iloc[:, :position], added, df.iloc[:, position + 1:]], axis=1)
+    cols = _replace_cols({c: df[c] for c in df.columns}, column, new_columns)
+    return pd.DataFrame(cols, index=df.index)
+
+
+def _transform_multi(s, step, state, existing_columns):
+    op, column, params = step["op"], step["column"], step["params"]
+    if op == "datetime_parts":
+        dates = da.parse_dates(s)
+        names = _date_part_names(existing_columns, column, prefix=params.get("prefix"))
+        return {
+            names[0]: dates.dt.year.astype("float64"),
+            names[1]: dates.dt.month.astype("float64"),
+            names[2]: dates.dt.day.astype("float64"),
+            names[3]: dates.dt.day_of_week.astype("float64"),
+        }
+    if op in ("onehot", "binary_encode"):
+        categories = state["categories"]
+        if not categories:
+            return {column: s}
+        text = as_text(s)
+        if op == "onehot":
+            return {f"{column}={c}": (text == c).astype("int8") for c in categories}
+        codes = text.map({c: i + 1 for i, c in enumerate(categories)}).fillna(0).astype(int)
+        width = len(categories).bit_length()
+        return {f"{column}_bit{b}": ((codes // 2 ** b) % 2).astype("int8")
+                for b in reversed(range(width))}
+    return None
+
+
+def _transform_single(s, step, state):
+    op, params = step["op"], step["params"]
+    if op == "to_numeric":
+        return da.to_number(s)
+    if op == "to_text":
+        return as_text(s)
+    if op == "clean_text":
+        return as_text(s).map(lambda v: " ".join(v.split()).lower() if isinstance(v, str) else v)
+    if op.startswith("impute_"):
+        if state["numeric"]:
+            return da.to_number(s).fillna(float(state["fill"]))
+        return s.astype(object).where(s.notna(), state["fill"])
+    if op in ("label_encode", "ordinal_encode"):
+        return as_text(s).map({c: i for i, c in enumerate(state["categories"])}).astype("float64")
+    if op == "frequency_encode":
+        text = as_text(s)
+        new = text.map(state["frequencies"]).astype("float64")
+        return new.mask(text.notna() & new.isna(), 0.0)
+    values = da.to_number(s)
+    if op == "minmax":
+        span = (state["max"] - state["min"]) or 1.0
+        return (values - state["min"]) / span * (params["new_max"] - params["new_min"]) + params["new_min"]
+    if op in ("zscore", "robust", "decimal_scaling"):
+        return (values - state["center"]) / state["scale"]
+    if op == "cap_outliers_iqr":
+        return values.clip(state["low"], state["high"])
+    if op == "log1p":
+        return np.log1p(values.where(values >= 0))
+    edges = state["edges"]
+    codes = pd.Series(_bin_codes(values.fillna(edges[0]).to_numpy(), edges), index=s.index)
+    if op == "discretize":
+        width = len(str(len(edges) - 1))
+        labels = {i: f"C{i + 1:0{width}d} [{edges[i]:.4g} ; {edges[i + 1]:.4g}]"
+                  for i in range(len(edges) - 1)}
+        new = codes.map(labels).astype(object)
+    elif params["method"] == "Frontières":
+        low = codes.map(state["low"]).astype("float64").fillna(values)
+        high = codes.map(state["high"]).astype("float64").fillna(values)
+        new = low.where((values - low) <= (high - values), high)
+    else:
+        new = codes.map(state["stats"]).astype("float64").fillna(state["default"])
+    return new.where(values.notna())
+
+
+def _apply_cols_step(cols, step, state):
+    """Applique une transformation sur un dictionnaire ordonné {nom: Series} sans reconstruire de DataFrame."""
+    op, column = step["op"], step["column"]
+    if op == "drop_column":
+        cols.pop(column)
+        return cols
+    s = cols[column]
+    replaced = _transform_multi(s, step, state, cols)
+    if replaced is not None:
+        return _replace_cols(cols, column, replaced)
+    new = _transform_single(s, step, state)
+    cols[column] = new if new.name == column else new.rename(column)
+    return cols
 
 
 def transform_step(df, step, state):
-    op, column, params = step["op"], step["column"], step["params"]
-    s = df[column]
+    op, column = step["op"], step["column"]
     if op == "drop_column":
         return df.drop(columns=column)
-    if op == "datetime_parts":
-        dates = da.parse_dates(s)
-        return _replace(df, column, {
-            f"{column}_annee": dates.dt.year.astype("float64"),
-            f"{column}_mois": dates.dt.month.astype("float64"),
-            f"{column}_jour": dates.dt.day.astype("float64"),
-            f"{column}_jour_semaine": dates.dt.dayofweek.astype("float64")})
-    if op in ("onehot", "binary_encode"):
-        text = as_text(s)
-        categories = state["categories"]
-        if op == "onehot":
-            return _replace(df, column, {f"{column}={c}": (text == c).astype("int8") for c in categories})
-        codes = text.map({c: i + 1 for i, c in enumerate(categories)}).fillna(0).astype(int)
-        width = len(categories).bit_length()
-        return _replace(df, column, {f"{column}_bit{b}": ((codes // 2 ** b) % 2).astype("int8")
-                                     for b in reversed(range(width))})
-    if op == "to_numeric":
-        new = da.to_number(s)
-    elif op == "to_text":
-        new = as_text(s)
-    elif op == "clean_text":
-        new = as_text(s).map(lambda v: " ".join(v.split()).lower() if isinstance(v, str) else v)
-    elif op.startswith("impute_"):
-        if state["numeric"]:
-            new = da.to_number(s).fillna(float(state["fill"]))
-        else:
-            new = s.astype(object).where(s.notna(), state["fill"])
-    elif op in ("label_encode", "ordinal_encode"):
-        new = as_text(s).map({c: i for i, c in enumerate(state["categories"])}).astype("float64")
-    elif op == "frequency_encode":
-        text = as_text(s)
-        new = text.map(state["frequencies"]).astype("float64")
-        new = new.mask(text.notna() & new.isna(), 0.0)
-    else:
-        values = da.to_number(s)
-        if op == "minmax":
-            span = (state["max"] - state["min"]) or 1.0
-            new = (values - state["min"]) / span * (params["new_max"] - params["new_min"]) + params["new_min"]
-        elif op in ("zscore", "robust", "decimal_scaling"):
-            new = (values - state["center"]) / state["scale"]
-        elif op == "cap_outliers_iqr":
-            new = values.clip(state["low"], state["high"])
-        elif op == "log1p":
-            new = np.log1p(values.where(values >= 0))
-        else:
-            edges = state["edges"]
-            codes = pd.Series(_bin_codes(values.fillna(edges[0]).to_numpy(), edges), index=s.index)
-            if op == "discretize":
-                width = len(str(len(edges) - 1))
-                labels = {i: f"C{i + 1:0{width}d} [{edges[i]:.4g} ; {edges[i + 1]:.4g}]"
-                          for i in range(len(edges) - 1)}
-                new = codes.map(labels).astype(object)
-            elif params["method"] == "Frontières":
-                low = codes.map(state["low"]).astype("float64").fillna(values)
-                high = codes.map(state["high"]).astype("float64").fillna(values)
-                new = low.where((values - low) <= (high - values), high)
-            else:
-                new = codes.map(state["stats"]).astype("float64").fillna(state["default"])
-            new = new.where(values.notna())
+    s = df[column]
+    replaced = _transform_multi(s, step, state, df.columns)
+    if replaced is not None:
+        return _replace(df, column, replaced)
     result = df.copy(deep=False)
-    result[column] = new
+    result[column] = _transform_single(s, step, state)
     return result
 
 
@@ -335,11 +409,43 @@ def apply_step(df, step):
 
 
 def run_steps(df, steps):
+    if not steps:
+        return df, []
+    cols = {c: df[c] for c in df.columns}
+    index = df.index
+    work_df = df
     log = []
     for step in steps:
-        df, message = apply_step(df, step)
-        log.append(message)
-    return df, log
+        op, column = step["op"], step["column"]
+        if column is not None and column not in cols:
+            raise ValueError(f"La colonne « {column} » n'existe plus.")
+        if OPERATIONS[op]["row"]:
+            if work_df is None:
+                work_df = pd.DataFrame(cols, index=index)
+            keep = row_mask(work_df, step)
+            result = work_df[keep]
+            if result.empty:
+                raise ValueError("Cette opération supprimerait toutes les lignes.")
+            log.append(f"{len(work_df) - len(result)} ligne(s) supprimée(s)")
+            work_df = result
+            cols = {c: work_df[c] for c in work_df.columns}
+            index = work_df.index
+            continue
+        if column is None:
+            raise ValueError("Choisissez une colonne.")
+        s = cols[column]
+        before = int(s.isna().sum())
+        state = _fit_series(s, step)
+        cols = _apply_cols_step(cols, step, state)
+        if not cols:
+            raise ValueError("Impossible de supprimer toutes les colonnes.")
+        work_df = None
+        if column in cols:
+            after = int(cols[column].isna().sum())
+            log.append(f"manquantes : {before} → {after}")
+        else:
+            log.append(f"{len(cols)} colonnes au total")
+    return (work_df if work_df is not None else pd.DataFrame(cols, index=index)), log
 
 
 class RecipeTransformer(TransformerMixin, BaseEstimator):
@@ -349,26 +455,34 @@ class RecipeTransformer(TransformerMixin, BaseEstimator):
         self.steps = steps
 
     def fit(self, X, y=None):
+        cols = {c: X[c] for c in X.columns}
+        last_use = {}
+        for idx, step in enumerate(self.steps):
+            if step["column"] is not None:
+                last_use[step["column"]] = idx
         self.fitted_ = []
-        for step in self.steps:
-            if step["column"] not in X.columns:
+        for idx, step in enumerate(self.steps):
+            column = step["column"]
+            if column not in cols:
                 continue
             try:
-                state = fit_step(X, step)
+                state = _fit_series(cols[column], step)
             except ValueError:
                 # Cas limite d'un échantillon d'apprentissage (ex. colonne vide dans un pli).
                 continue
-            X = transform_step(X, step, state)
+            if step["op"] in ("drop_column", "datetime_parts", "onehot", "binary_encode") or last_use[column] > idx:
+                cols = _apply_cols_step(cols, step, state)
             self.fitted_.append((step, state))
-        if X.shape[1] == 0:
+        if not cols:
             raise ValueError("Toutes les variables explicatives ont été supprimées.")
         return self
 
     def transform(self, X):
+        cols = {c: X[c] for c in X.columns}
         for step, state in self.fitted_:
-            if step["column"] in X.columns:
-                X = transform_step(X, step, state)
-        return X
+            if step["column"] in cols:
+                cols = _apply_cols_step(cols, step, state)
+        return pd.DataFrame(cols, index=X.index)
 
 
 def auto_steps(df, target=None, normalization="minmax", cap_outliers=False,
@@ -377,80 +491,106 @@ def auto_steps(df, target=None, normalization="minmax", cap_outliers=False,
     steps = []
     work = df
 
-    def add(op, column=None, **params):
+    def add_row(op, column=None, **params):
         nonlocal work
         step = make_step(op, column, **params)
         work, _ = apply_step(work, step)
         steps.append(step)
 
     if drop_duplicates and work.duplicated().any():
-        add("drop_duplicates")
+        add_row("drop_duplicates")
     if target is not None:
         if da.column_type(work[target])[0] == da.MIXED:
             ratio = da.to_number(work[target].dropna()).notna().mean()
-            add("to_numeric" if ratio >= MIXED_THRESHOLD else "to_text", target)
+            add_row("to_numeric" if ratio >= MIXED_THRESHOLD else "to_text", target)
         if work[target].isna().any():
-            add("drop_rows_missing", target)
+            add_row("drop_rows_missing", target)
 
-    for column in list(work.columns):
+    cols = {c: work[c] for c in work.columns}
+
+    def add_col(op, column, **params):
+        nonlocal cols
+        step = make_step(op, column, **params)
+        state = _fit_series(cols[column], step)
+        cols = _apply_cols_step(cols, step, state)
+        if not cols:
+            raise ValueError("Impossible de supprimer toutes les colonnes.")
+        steps.append(step)
+
+    for column in list(cols):
         if column == target:
             continue
-        kind, _ = da.column_type(work[column])
-        if kind in (da.EMPTY, da.CONSTANT, da.ID, da.TEXT) or work[column].isna().mean() > max_missing:
-            add("drop_column", column)
+        s = cols[column]
+        kind, _ = da.column_type(s)
+        if kind in (da.EMPTY, da.CONSTANT, da.ID, da.TEXT) or s.isna().mean() > max_missing:
+            add_col("drop_column", column)
             continue
         if kind == da.DATE:
-            add("datetime_parts", column)
-            for part in ("annee", "mois", "jour", "jour_semaine"):
-                name = f"{column}_{part}"
-                if work[name].nunique() <= 1:
-                    add("drop_column", name)
+            default_names = tuple(f"{column}_{part}" for part in _DATE_PARTS)
+            if any(name in cols and name != column for name in default_names):
+                prefix = _unique_date_prefix(cols, column)
+                part_names = _date_part_names(cols, column, prefix=prefix)
+                add_col("datetime_parts", column, prefix=prefix)
+            else:
+                part_names = default_names
+                add_col("datetime_parts", column)
+            for name in part_names:
+                part_s = cols[name]
+                part_unique = part_s.nunique()
+                if part_unique <= 1:
+                    add_col("drop_column", name)
                     continue
-                if work[name].isna().any():
-                    add("impute_median", name)
-                if normalization != "none":
-                    add(normalization, name)
+                if part_s.isna().any():
+                    add_col("impute_median", name)
+                already_unit = (normalization == "minmax" and part_unique <= 2
+                                and set(part_s.dropna().unique()) <= {0, 1})
+                if normalization != "none" and not already_unit:
+                    add_col(normalization, name)
             continue
         if kind == da.MIXED:
-            ratio = da.to_number(work[column].dropna()).notna().mean()
-            add("to_numeric" if ratio >= MIXED_THRESHOLD else "to_text", column)
-        s = work[column]
+            ratio = da.to_number(s.dropna()).notna().mean()
+            add_col("to_numeric" if ratio >= MIXED_THRESHOLD else "to_text", column)
+            s = cols[column]
         numeric = da.is_numeric(s) and not pd.api.types.is_bool_dtype(s)
         if not numeric and kind not in (da.NOMINAL, da.ORDINAL):
             if da.to_number(s.dropna()).notna().all():
-                add("to_numeric", column)
+                add_col("to_numeric", column)
+                s = cols[column]
                 numeric = True
-        s = work[column]
-        if s.nunique() <= 1:
-            add("drop_column", column)
+        unique = s.nunique()
+        if unique <= 1:
+            add_col("drop_column", column)
         elif numeric:
-            unique = s.nunique()
             if s.isna().any():
                 if unique <= 10:
-                    add("impute_mode", column)
+                    add_col("impute_mode", column)
                 elif abs(s.skew()) > 1:
-                    add("impute_median", column)
+                    add_col("impute_median", column)
                 else:
-                    add("impute_mean", column)
+                    add_col("impute_mean", column)
             if unique > 10 and cap_outliers:
-                add("cap_outliers_iqr", column)
-            if unique > 2 and normalization != "none":
-                add(normalization, column)
+                add_col("cap_outliers_iqr", column)
+            already_unit = (normalization == "minmax" and unique <= 2
+                            and set(s.dropna().unique()) <= {0, 1})
+            if normalization != "none" and not already_unit:
+                add_col(normalization, column)
         else:
-            text = as_text(work[column]).dropna()
+            text = as_text(s).dropna()
             if text.str.split().str.join(" ").str.lower().nunique() < text.nunique():
-                add("clean_text", column)
-            if work[column].isna().any():
-                add("impute_mode", column)
+                add_col("clean_text", column)
+                s = cols[column]
+            if s.isna().any():
+                add_col("impute_mode", column)
+                s = cols[column]
             if encode:
-                values = as_text(work[column]).dropna().unique()
+                values = as_text(s).dropna().unique()
                 order = da.known_order(values)
                 if len(values) <= 2:
-                    add("label_encode", column)
+                    add_col("label_encode", column)
                 elif order:
-                    add("ordinal_encode", column, order=",".join(order))
+                    add_col("ordinal_encode", column, order=",".join(order))
                 elif len(values) <= 15:
-                    add("onehot", column)
+                    add_col("onehot", column)
                 else:
-                    add("frequency_encode", column)
+                    add_col("frequency_encode", column)
     return steps

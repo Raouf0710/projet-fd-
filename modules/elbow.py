@@ -5,6 +5,7 @@ Seul le jeu d'apprentissage est utilisé : le jeu de test ne sert pas à choisir
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from sklearn.model_selection import train_test_split
 from sklearn.neighbors import NearestNeighbors
 from sklearn.pipeline import Pipeline
 
@@ -49,15 +50,27 @@ def elbow_point(errors):
     if span <= 0:
         return best + 1
     y = (segment - segment[-1]) / span
-    return int(np.argmax(1 - x - y)) + 1
+    distances = 1 - x - y
+    # Évalue uniquement les points intérieurs : si aucun ne passe sous la corde, retourne k_min.
+    interior_idx = int(np.argmax(distances[1:best])) + 1
+    if distances[interior_idx] <= 1e-12:
+        return best + 1
+    return interior_idx + 1
 
 
 def k_search(data, config, k_max, weights, metric, scale):
     X, y = data.X_train, data.y_train
     notes = []
     if len(y) > MAX_ROWS:
-        chosen = np.random.default_rng(config.seed).choice(len(y), MAX_ROWS, replace=False)
-        X, y = X.iloc[chosen], y.iloc[chosen]
+        n_classes = y.nunique() if config.task == CLASSIFICATION else 0
+        can_stratify = (config.task == CLASSIFICATION and config.stratify
+                        and y.value_counts().min() >= 2
+                        and min(MAX_ROWS, len(y) - MAX_ROWS) >= n_classes)
+        if can_stratify:
+            X, _, y, _ = train_test_split(X, y, train_size=MAX_ROWS, stratify=y, random_state=config.seed)
+        else:
+            chosen = np.random.default_rng(config.seed).choice(len(y), MAX_ROWS, replace=False)
+            X, y = X.iloc[chosen], y.iloc[chosen]
         notes.append(f"Courbes calculées sur un échantillon de {MAX_ROWS} lignes d'apprentissage.")
     if config.task == CLASSIFICATION:
         classes = list(data.classes)

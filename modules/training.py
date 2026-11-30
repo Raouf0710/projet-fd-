@@ -53,6 +53,20 @@ class Sanitizer(TransformerMixin, BaseEstimator):
         return self
 
     def transform(self, X):
+        # Chemin rapide si toutes les colonnes attendues sont déjà numériques (sans dates).
+        if not self.dates_ and len(self.numeric_) == len(self.columns_) and set(self.columns_).issubset(X.columns):
+            frame = X if list(X.columns) == self.columns_ else X[self.columns_]
+            dtypes = frame.dtypes
+            if all(isinstance(dt, np.dtype) and (np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer))
+                   for dt in dtypes):
+                has_inf = any(
+                    np.isinf(frame[c].to_numpy(copy=False)).any()
+                    for c, dt in zip(self.columns_, dtypes)
+                    if np.issubdtype(dt, np.floating)
+                )
+                if not has_inf:
+                    return frame.astype("float64")
+
         output = {}
         for column in self.columns_:
             s = X[column] if column in X.columns else pd.Series(np.nan, index=X.index)
@@ -61,6 +75,10 @@ class Sanitizer(TransformerMixin, BaseEstimator):
             elif column in self.dates_:
                 dates = da.parse_dates(s)  # exprimées en jours depuis le 01/01/1970
                 output[column] = (dates - pd.Timestamp("1970-01-01", tz=dates.dt.tz)).dt.total_seconds() / 86400
+            elif isinstance(s.dtype, np.dtype) and np.issubdtype(s.dtype, np.floating) and not np.isinf(s.to_numpy(copy=False)).any():
+                output[column] = s.astype("float64")
+            elif isinstance(s.dtype, np.dtype) and np.issubdtype(s.dtype, np.integer):
+                output[column] = s.astype("float64")
             else:
                 output[column] = da.to_number(s)
         return pd.DataFrame(output, index=X.index)
@@ -172,11 +190,15 @@ def splitter(data, config):
         smallest = int(data.y_train.value_counts().min())
         if smallest >= 2:
             return StratifiedKFold(min(folds, smallest), shuffle=True, random_state=config.seed)
+        msg = "Validation croisée non stratifiée : au moins une classe ne compte qu'un exemple d'apprentissage."
+        if msg not in data.warnings:
+            data.warnings.append(msg)
     return KFold(folds, shuffle=True, random_state=config.seed)
 
 
-def _evaluate(pipeline, X, y, task, classes, positive):
-    prediction = pipeline.predict(X)
+def _evaluate(pipeline, X, y, task, classes, positive, prediction=None):
+    if prediction is None:
+        prediction = pipeline.predict(X)
     proba = None
     if task == CLASSIFICATION:
         # Réaligne les probabilités si une classe manque dans un pli.
@@ -196,9 +218,17 @@ def train(algorithm, params, data, config, progress=None):
     for i, (fit_index, check_index) in enumerate(folds):
         if progress:
             progress(i / (len(folds) + 1), f"Validation croisée {i + 1}/{len(folds)}")
-        model = clone(pipeline).fit(data.X_train.iloc[fit_index], data.y_train.iloc[fit_index])
+        y_fit = data.y_train.iloc[fit_index]
+        if config.task == CLASSIFICATION and y_fit.nunique() < 2:
+            msg = "Au moins un pli de validation croisée a été ignoré (une seule classe en apprentissage)."
+            if msg not in data.warnings:
+                data.warnings.append(msg)
+            continue
+        model = clone(pipeline).fit(data.X_train.iloc[fit_index], y_fit)
         scores.append(_evaluate(model, data.X_train.iloc[check_index], data.y_train.iloc[check_index],
                                 config.task, data.classes, config.positive)[2])
+    if not scores:
+        raise ValueError("Validation croisée impossible : aucun pli ne contient au moins 2 classes en apprentissage.")
     cv_time = time.perf_counter() - start
 
     if progress:
@@ -207,10 +237,11 @@ def train(algorithm, params, data, config, progress=None):
     pipeline.fit(data.X_train, data.y_train)
     fit_time = time.perf_counter() - start
     start = time.perf_counter()
-    pipeline.predict(data.X_test)
+    prediction = pipeline.predict(data.X_test)
     predict_time = time.perf_counter() - start
-    prediction, proba, test_metrics = _evaluate(pipeline, data.X_test, data.y_test,
-                                                config.task, data.classes, config.positive)
+    prediction, proba, test_metrics = _evaluate(
+        pipeline, data.X_test, data.y_test, config.task, data.classes, config.positive, prediction=prediction
+    )
     scores = pd.DataFrame(scores)
     return {
         "key": algorithm.key, "name": algorithm.name, "task": config.task, "params": dict(params),
@@ -218,8 +249,8 @@ def train(algorithm, params, data, config, progress=None):
         "positive": config.positive, "pipeline": pipeline, "metrics": test_metrics,
         "cv": pd.DataFrame({"Métrique": scores.columns, "Moyenne": scores.mean().values,
                             "Écart-type": scores.std(ddof=0).values}),
-        "folds": len(folds), "fit_time": fit_time, "predict_time": predict_time, "cv_time": cv_time,
+        "folds": len(scores), "fit_time": fit_time, "predict_time": predict_time, "cv_time": cv_time,
         "y_test": data.y_test, "y_pred": prediction, "proba": proba,
         "n_train": len(data.y_train), "n_test": len(data.y_test),
-        "details": algorithm.details(pipeline, config.task), "warnings": data.warnings,
+        "details": algorithm.details(pipeline, config.task), "warnings": list(data.warnings),
     }

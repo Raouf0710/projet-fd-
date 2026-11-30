@@ -1,6 +1,7 @@
 import json
 import uuid
 
+import pandas as pd
 import streamlit as st
 
 from modules import data_analysis as da
@@ -26,6 +27,10 @@ def keep_valid(key, options, default):
         st.session_state[key] = default
 
 
+def _sync_target():
+    st.session_state["w_auto_target"] = st.session_state["w_target"]
+
+
 # ---------------- 1. Cible et découpage ----------------
 st.subheader("Cible, variables et découpage")
 dropped = {s["column"] for s in steps if s["op"] == "drop_column"}
@@ -36,24 +41,43 @@ if not available:
 suggested = st.session_state.get("w_auto_target")
 keep_valid("w_target", available, suggested if suggested in available else available[-1])
 left, right = st.columns(2)
-target = left.selectbox("Variable cible", available, key="w_target", disabled=busy, persist_state="session")
+target = left.selectbox("Variable cible", available, key="w_target", disabled=busy,
+                        on_change=_sync_target, persist_state="session")
 
 task_key = f"w_task_{target}"
-st.session_state.setdefault(task_key, training.default_task(raw[target]))
+task_ver_key = f"w_task_ver_{target}"
+if task_key not in st.session_state or st.session_state.get(task_ver_key) != st.session_state.version:
+    st.session_state[task_key] = training.default_task(training.target_values(raw, data, steps, target))
+    st.session_state[task_ver_key] = st.session_state.version
 labels = {CLASSIFICATION: "Classification", REGRESSION: "Régression (cible numérique)"}
 task = right.radio("Type de problème", list(labels), format_func=labels.get, key=task_key,
                    horizontal=True, disabled=busy, persist_state="session")
 
 candidates = [c for c in available if c != target]
 features_key = f"w_features_{target}"
+prev_dropped_key = f"w_prev_dropped_{target}"
+ignored = (da.ID, da.TEXT, da.CONSTANT, da.EMPTY)
 if features_key not in st.session_state:
-    ignored = (da.ID, da.TEXT, da.CONSTANT, da.EMPTY)
     st.session_state[features_key] = [c for c in candidates if da.column_type(raw[c])[0] not in ignored]
 else:
-    st.session_state[features_key] = [c for c in st.session_state[features_key] if c in candidates]
+    restored = st.session_state.get(prev_dropped_key, set()) - dropped
+    current = set(st.session_state[features_key])
+    for col in restored:
+        if col in candidates and da.column_type(raw[col])[0] not in ignored:
+            current.add(col)
+    st.session_state[features_key] = [c for c in candidates if c in current]
+st.session_state[prev_dropped_key] = set(dropped)
 features = st.multiselect("Variables explicatives", candidates, key=features_key, disabled=busy, persist_state="session",
                           help="Les identifiants, textes libres et colonnes constantes sont exclus par défaut. "
                                "Les opérations de prétraitement sont appliquées automatiquement.")
+expanded = list(dict.fromkeys(
+    s["column"] for s in steps
+    if s["op"] in ("onehot", "binary_encode", "datetime_parts") and s["column"] in candidates
+))
+if expanded:
+    cols_text = ", ".join(f"« {col} »" for col in expanded[:5]) + ("…" if len(expanded) > 5 else "")
+    st.caption(f"Les colonnes {cols_text} apparaissent sous leur nom d'origine : "
+               "leur encodage ou décomposition (one-hot, binaire, dates) est rejoué automatiquement à l'entraînement.")
 
 for key, value in (("w_test", 20), ("w_folds", 5), ("w_seed", 42), ("w_stratify", True),
                    ("w_max_rows", 50_000)):
@@ -92,6 +116,8 @@ key = st.selectbox("Choisir un algorithme", list(algorithms), format_func=lambda
 algorithm = algorithms[key]
 if task == REGRESSION:
     st.caption("Naive Bayes et C4.5 sont réservés à la classification.")
+else:
+    st.caption("La régression linéaire multiple est réservée à la régression (cible numérique).")
 scaled = any(pp.OPERATIONS[s["op"]]["family"] == "Normalisation" and s["column"] != target for s in steps)
 defaults = {"scale": False} if scaled and key == "knn" else None
 params = ui.param_widgets(algorithm.params(task), f"w_p_{key}_{task}_{int(scaled)}", busy, defaults)
@@ -107,7 +133,10 @@ if algorithm.needs_k:
     search = st.session_state.ksearch
     ready = search is not None and search["id"] == search_id
     if not ready:
-        st.info("Tracez les courbes avec la configuration actuelle pour pouvoir lancer K-NN.")
+        if search is not None:
+            st.warning("Configuration modifiée : retracez les courbes pour mettre à jour k.")
+        else:
+            st.info("Tracez les courbes avec la configuration actuelle pour pouvoir lancer K-NN.")
     else:
         for note in search["notes"]:
             st.caption(note)
@@ -129,39 +158,41 @@ if algorithm.needs_k:
 # ---------------- 4. Exécution ----------------
 st.button(f"▶️ Lancer {algorithm.name}", type="primary", on_click=start, args=("train",),
           disabled=busy or not ready or not features)
+progress_slot = st.empty()
 
-if key in st.session_state.results and not busy:
+if st.session_state.signature == signature and key in st.session_state.results and not busy:
     result = st.session_state.results[key]
     st.markdown(f"**Dernier résultat de {result['name']}**")
     for column, (name, value) in zip(st.columns(len(result["metrics"])), result["metrics"].items()):
-        column.metric(name, f"{value:.4f}")
+        column.metric(name, "—" if pd.isna(value) else f"{value:.4f}")
     st.page_link("pages/5_resultats.py", label="Voir tous les résultats", icon=":material/arrow_forward:")
 
 # Le travail est exécuté après l'affichage : tous les widgets ci-dessus sont alors désactivés.
 if busy:
     job = st.session_state.running
     try:
-        bar = st.progress(0.0, "Préparation des données…")
-        prepared = training.prepare(raw, data, steps, config)
-        if job == "k":
-            with st.spinner("Calcul des courbes pour chaque k…"):
-                search = elbow.k_search(prepared, config, k_max, params["weights"], params["metric"],
-                                        params["scale"])
-            st.session_state.ksearch = {**search, "id": search_id, "stamp": uuid.uuid4().hex}
-        else:
-            if algorithm.needs_k:
-                params["n_neighbors"] = int(params_k)
-            with st.spinner(f"{algorithm.name} en cours d'exécution…"):
-                result = training.train(algorithm, params, prepared, config, bar.progress)
-            if st.session_state.signature != signature:
-                st.session_state.results = {}
-            st.session_state.signature = signature
-            st.session_state.results[key] = result
-            st.session_state.pdf = None
-            state.flash("success", f"{algorithm.name} terminé en "
-                        f"{result['cv_time'] + result['fit_time'] + result['predict_time']:.2f} s.")
-            for note in result["warnings"]:
-                state.flash("warning", note)
+        with progress_slot.container():
+            bar = st.progress(0.0, "Préparation des données…")
+            prepared = training.prepare(raw, data, steps, config)
+            if job == "k":
+                with st.spinner("Calcul des courbes pour chaque k…"):
+                    search = elbow.k_search(prepared, config, k_max, params["weights"], params["metric"],
+                                            params["scale"])
+                st.session_state.ksearch = {**search, "id": search_id, "stamp": uuid.uuid4().hex}
+            else:
+                if algorithm.needs_k:
+                    params["n_neighbors"] = int(params_k)
+                with st.spinner(f"{algorithm.name} en cours d'exécution…"):
+                    result = training.train(algorithm, params, prepared, config, bar.progress)
+                if st.session_state.signature != signature:
+                    st.session_state.results = {}
+                st.session_state.signature = signature
+                st.session_state.results[key] = result
+                st.session_state.pdf = None
+                state.flash("success", f"{algorithm.name} terminé en "
+                            f"{result['cv_time'] + result['fit_time'] + result['predict_time']:.2f} s.")
+                for note in result["warnings"]:
+                    state.flash("warning", note)
     except Exception as error:
         state.flash("error", f"Exécution impossible : {error}")
     finally:

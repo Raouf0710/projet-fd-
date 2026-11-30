@@ -17,9 +17,10 @@ class NaiveBayesClassifier(ClassifierMixin, BaseEstimator):
     Une valeur manquante ou inconnue est simplement ignorée dans le produit.
     """
 
-    def __init__(self, variant=AUTO, alpha=1.0):
+    def __init__(self, variant=AUTO, alpha=1.0, var_smoothing=1e-5):
         self.variant = variant
         self.alpha = alpha
+        self.var_smoothing = var_smoothing
 
     def _choose(self, X):
         numeric = X.select_dtypes(include=np.number)
@@ -29,8 +30,10 @@ class NaiveBayesClassifier(ClassifierMixin, BaseEstimator):
             return MIXED
         values = numeric.to_numpy(dtype=float)
         values = values[~np.isnan(values)]
-        counts = values.size and values.min() >= 0 and np.all(np.mod(values, 1) == 0)
-        return MULTINOMIAL if counts else GAUSSIAN
+        if values.size and values.min() >= 0 and np.all(np.mod(values, 1) == 0):
+            if float((values == 0).mean()) >= 0.2:
+                return MULTINOMIAL
+        return GAUSSIAN
 
     def fit(self, X, y):
         self.variant_ = self._choose(X) if self.variant == AUTO else self.variant
@@ -46,7 +49,7 @@ class NaiveBayesClassifier(ClassifierMixin, BaseEstimator):
                                  "gaussienne ou une normalisation Min-Max.")
             self.model_ = MultinomialNB(alpha=self.alpha).fit(Z, y)
         else:
-            self.model_ = GaussianNB().fit(Z, y)
+            self.model_ = GaussianNB(var_smoothing=float(self.var_smoothing)).fit(Z, y)
         return self
 
     def _fit_mixed(self, X, codes):
@@ -55,7 +58,10 @@ class NaiveBayesClassifier(ClassifierMixin, BaseEstimator):
         self.columns_ = list(X.columns)
         self.tables_ = {}
         numeric = X.select_dtypes(include=np.number)
-        floor = 1e-9 * max(float(np.nan_to_num(numeric.var(ddof=0).max())), 1.0) if numeric.shape[1] else 1e-9
+        max_var = float(np.nan_to_num(numeric.var(ddof=0).max())) if numeric.shape[1] else 1.0
+        if max_var <= 0:
+            max_var = 1.0
+        floor = max(float(self.var_smoothing), 1e-9) * max_var
         for column in self.columns_:
             s = X[column]
             if column in numeric.columns:
@@ -102,13 +108,19 @@ class NaiveBayes(Algorithm):
 
     def params(self, task):
         return [
-            Param("variant", "Variante", "choice", AUTO, options=[AUTO, GAUSSIAN, MULTINOMIAL, MIXED]),
+            Param("variant", "Variante", "choice", AUTO, options=[AUTO, GAUSSIAN, MULTINOMIAL, MIXED],
+                  help="Automatique : Multinomial sur comptages/données creuses d'entiers ≥ 0 (≥ 20 % de zéros), "
+                       "Gaussien sur les autres numériques, Catégoriel/mixte sinon."),
             Param("alpha", "Lissage alpha (Laplace)", "float", 1.0, 0.01, 10.0,
                   help="Utilisé par les variantes multinomiale et catégorielle."),
+            Param("var_smoothing", "Lissage variance (Gaussien)", "float", 1e-5, 1e-9, 1.0,
+                  help="Part de variance maximale ajoutée pour stabiliser la loi normale (ex. 0.001 sur pixels)."),
         ]
 
     def build(self, params, task, seed):
-        return [("model", NaiveBayesClassifier(params["variant"], float(params["alpha"])))]
+        return [("model", NaiveBayesClassifier(
+            params["variant"], float(params["alpha"]), float(params.get("var_smoothing", 1e-5))
+        ))]
 
     def details(self, pipeline, task):
         model = pipeline.named_steps["model"]

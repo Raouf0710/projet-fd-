@@ -84,7 +84,7 @@ def column_type(s):
         integers = bool(np.all(np.mod(values.to_numpy(dtype="float64"), 1) == 0))
         if integers and unique == n and n > 20:
             name = str(s.name)
-            named = re.search(r"(^|[_ ])(id|index)($|[_ ])|Id$|ID$|^Unnamed", name, re.I if name.islower() else 0)
+            named = re.search(r"(?i:(^|[_ ])(id|index)($|[_ ])|^unnamed)|Id$|ID$", name)
             if named or name.lower() in ("id", "index") or bool((values.diff().dropna() == 1).all()):
                 return ID, "valeurs toutes différentes"
         return (NUM_DISC, "entiers") if integers else (NUM_CONT, "")

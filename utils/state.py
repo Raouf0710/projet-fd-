@@ -9,14 +9,15 @@ from modules import preprocessing as pp
 DEFAULTS = {
     "raw": None, "data": None, "name": None, "notes": [], "version": None,
     "steps": [], "log": [], "results": {}, "signature": None, "ksearch": None,
-    "running": None, "flash": [], "pdf": None,
+    "running": None, "flash": [], "pdf": None, "last_upload": None,
+    "dropped_history": set(),
 }
 
 
 def init():
     for key, value in DEFAULTS.items():
         if key not in st.session_state:
-            st.session_state[key] = value.copy() if isinstance(value, (list, dict)) else value
+            st.session_state[key] = value.copy() if isinstance(value, (list, dict, set)) else value
 
 
 def flash(kind, message):
@@ -41,7 +42,7 @@ def set_dataset(df, name, notes):
             del st.session_state[key]
     st.session_state.results = {}
     invalidate()
-    st.session_state.update(raw=df, data=df, name=name, notes=notes, steps=[], log=[])
+    st.session_state.update(raw=df, data=df, name=name, notes=notes, steps=[], log=[], dropped_history=set())
 
 
 def _entry(step, message):

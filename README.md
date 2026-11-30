@@ -8,7 +8,7 @@ Aucun jeu de données n'est inclus : vous importez le vôtre dans l'interface.
 Python **3.11 ou plus récent** est recommandé (testé avec 3.11 et 3.13).
 
 ```bash
-cd projet_fd_streamlit
+cd projet-fd-   # ou le dossier du projet (ex. "Projet FD")
 python -m venv .venv
 .venv\Scripts\activate          # Windows
 source .venv/bin/activate       # Linux / macOS
@@ -18,6 +18,12 @@ streamlit run app.py
 
 L'application s'ouvre sur http://localhost:8501. Lancez la commande depuis le dossier du projet.
 Thème clair / sombre : menu ⋮ → Settings.
+
+Tests automatisés :
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## 2. Parcours
 
@@ -35,7 +41,7 @@ Thème clair / sombre : menu ⋮ → Settings.
 ## 3. Architecture
 
 ```
-projet_fd_streamlit/
+projet-fd-/
 ├── app.py                  point d'entrée : navigation et barre latérale
 ├── requirements.txt
 ├── .streamlit/config.toml  thème clair / sombre, taille maximale des fichiers (2 Go)
@@ -54,6 +60,7 @@ projet_fd_streamlit/
 │       ├── params.py       description des paramètres
 │       ├── knn.py  naive_bayes.py  c45.py  cart.py  regression.py
 ├── pages/                  une page Streamlit par module
+├── tests/                  tests unitaires et d'intégration (unittest)
 └── utils/
     ├── state.py            session_state
     └── ui.py               composants d'affichage
@@ -94,7 +101,8 @@ Principe : `pages/` affiche, `modules/` calcule, `utils/state.py` garde l'état 
   d'erreur compare apprentissage et validation. Le coude est suggéré s'il est à moins d'une erreur
   standard du minimum, sinon c'est le minimum. L'utilisateur peut choisir un autre k.
 - **Naive Bayes** (pas de k) : en automatique, multinomial si toutes les valeurs sont des entiers
-  positifs, gaussien si elles sont numériques, catégoriel / mixte avec Laplace sinon.
+  positifs avec au moins 20 % de zéros (comptages / données creuses), gaussien si elles sont numériques,
+  catégoriel / mixte avec Laplace sinon. Un paramètre de lissage de variance (`var_smoothing`) est aussi disponible.
 - **C4.5** : écrit à la main (scikit-learn ne le fournit pas) : ratio de gain parmi les attributs au
   gain au moins moyen, divisions multiples, seuils continus avec correction MDL, valeurs manquantes
   pondérées, élagage pessimiste.

@@ -106,11 +106,22 @@ def pdf_report(info, steps_log, results):
     def table(df):
         cell = styles["BodyText"].clone("cell", fontSize=7, leading=9)
         head = styles["BodyText"].clone("head", fontSize=7, leading=9, fontName="DejaVu-Bold")
+
+        def format_cell(v):
+            if pd.isna(v):
+                return "—"
+            if isinstance(v, (float, np.floating)):
+                return f"{v:.4f}"
+            return str(v)
+
         rows = [[Paragraph(escape(str(c)), head) for c in df.columns]]
-        for values in df.itertuples(index=False):
-            rows.append([Paragraph(escape(f"{v:.4f}" if isinstance(v, float) else str(v)), cell)
-                         for v in values])
-        widths = [width * 0.2] + [width * 0.8 / (len(df.columns) - 1)] * (len(df.columns) - 1)
+        for values in df.itertuples(index=False, name=None):
+            rows.append([Paragraph(escape(format_cell(v)), cell) for v in values])
+        n_cols = len(df.columns)
+        if n_cols <= 1:
+            widths = [width] * n_cols
+        else:
+            widths = [width * 0.2] + [width * 0.8 / (n_cols - 1)] * (n_cols - 1)
         output = Table(rows, colWidths=widths, repeatRows=1)
         output.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
                                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e0e7ff")),

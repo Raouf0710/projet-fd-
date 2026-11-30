@@ -67,6 +67,8 @@ if result["task"] == CLASSIFICATION:
             st.plotly_chart(evaluation.roc_figure(
                 [(str(c["classe"]), c["fpr"], c["tpr"], c["auc"]) for c in shown],
                 "Courbe ROC" + (" (one-vs-rest)" if len(classes) > 2 else "")))
+            if len(classes) > 10:
+                st.caption("10 classes les plus fréquentes affichées.")
     st.subheader("Rapport par classe")
     st.dataframe(evaluation.report_table(y_true, y_pred, classes), hide_index=True, width="stretch")
 else:
@@ -83,5 +85,9 @@ ui.details(result["details"])
 st.subheader("Prédictions sur le jeu de test")
 predictions = export.test_predictions(result)
 ui.table(predictions, limit=200, hide_index=True)
-st.download_button("⬇️ Télécharger (CSV)", export.csv_bytes(predictions), f"predictions_{key}.csv", "text/csv")
-st.page_link("pages/6_comparaison.py", label="Comparer les algorithmes", icon=":material/arrow_forward:")
+st.download_button("⬇️ Télécharger (CSV)", export.csv_bytes(predictions), f"predictions_{key}.csv", "text/csv",
+                   on_click="ignore")
+c1, c2, c3 = st.columns(3)
+c1.page_link("pages/6_comparaison.py", label="Comparer les algorithmes", icon=":material/arrow_forward:")
+c2.page_link("pages/7_prediction.py", label="Faire une prédiction", icon=":material/psychology:")
+c3.page_link("pages/8_export.py", label="Exporter les résultats", icon=":material/download:")

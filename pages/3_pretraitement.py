@@ -15,6 +15,18 @@ def column_summary(df, column):
                f"Manquantes : {int(df[column].isna().sum())} · valeurs différentes : {df[column].nunique()}")
 
 
+def keep_valid(key, options, default):
+    """Initialise un widget et corrige une valeur devenue impossible."""
+    if key not in st.session_state or st.session_state[key] not in options:
+        st.session_state[key] = default
+
+
+def _sync_auto_target():
+    chosen = st.session_state.get("w_auto_target")
+    if chosen is not None and chosen in st.session_state.raw.columns:
+        st.session_state["w_target"] = chosen
+
+
 def apply(action):
     try:
         action()
@@ -35,9 +47,11 @@ with automatic:
     raw = st.session_state.raw
     left, right = st.columns(2)
     options = list(raw.columns)
-    st.session_state.setdefault("w_auto_target", options[-1])
+    default_target = st.session_state.get("w_target")
+    keep_valid("w_auto_target", [None, *options], default_target if default_target in options else options[-1])
     target = left.selectbox("Colonne cible (à ne pas transformer)", [None, *options], key="w_auto_target",
-                            format_func=lambda c: "Aucune" if c is None else c, persist_state="session")
+                            format_func=lambda c: "Aucune" if c is None else c,
+                            on_change=_sync_auto_target, persist_state="session")
     methods = {"minmax": "Min-Max [0 ; 1]", "zscore": "Z-score", "robust": "Robuste",
                "decimal_scaling": "Échelle décimale", "none": "Aucune"}
     normalization = right.selectbox("Normalisation des variables numériques", list(methods),
@@ -62,24 +76,41 @@ with automatic:
 with manual:
     left, right = st.columns([1, 2])
     with left:
-        if st.session_state.get("w_column") not in data.columns:
-            st.session_state.w_column = data.columns[0]
+        keep_valid("w_column", list(data.columns), data.columns[0])
         column = st.selectbox("Colonne", data.columns, key="w_column", persist_state="session")
         column_summary(data, column)
         families = list(dict.fromkeys(o["family"] for o in pp.OPERATIONS.values()))
+        keep_valid("w_family", families, families[0])
         family = st.selectbox("Famille d'opérations", families, key="w_family", persist_state="session")
         operations = [k for k, o in pp.OPERATIONS.items() if o["family"] == family]
-        op = st.selectbox("Opération", operations, format_func=lambda k: pp.OPERATIONS[k]["label"])
+        keep_valid("w_manual_op", operations, operations[0])
+        op = st.selectbox("Opération", operations, format_func=lambda k: pp.OPERATIONS[k]["label"],
+                          key="w_manual_op", persist_state="session")
         info = pp.OPERATIONS[op]
         whole = False
         if info["dataset"]:
+            if st.session_state.get("w_manual_whole_op") != op:
+                st.session_state.w_manual_whole = (op == "drop_duplicates")
+                st.session_state.w_manual_whole_op = op
             whole = st.checkbox("Appliquer à tout le jeu de données (toutes les colonnes)",
-                                value=op == "drop_duplicates")
+                                key="w_manual_whole", persist_state="session")
+        else:
+            st.session_state.w_manual_whole_op = None
         params = ui.param_widgets(info["params"], f"op_{op}")
+        target_cols = {st.session_state.get("w_auto_target"), st.session_state.get("w_target")} - {None}
+        target_note = None
+        if not whole and column in target_cols and not info["row"] and op not in pp.TARGET_OPERATIONS:
+            allowed = ", ".join(f"{pp.OPERATIONS[k]['label']} ({k})"
+                                for k in pp.OPERATIONS if k in pp.TARGET_OPERATIONS)
+            target_note = (f"« {column} » est sélectionnée comme variable cible : lors de la modélisation, "
+                           f"seules les opérations suivantes lui sont appliquées : {allowed}.")
+            st.warning(target_note)
         if st.button("Appliquer", type="primary"):
             def run():
                 state.add_steps([pp.make_step(op, None if whole else column, **params)])
                 state.flash("success", f"{info['label']} : {st.session_state.log[-1]['Effet']}.")
+                if target_note:
+                    state.flash("warning", target_note)
             apply(run)
     with right:
         st.markdown(f"**Aperçu de « {column} »**")

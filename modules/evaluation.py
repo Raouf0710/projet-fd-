@@ -3,9 +3,9 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from sklearn.metrics import (accuracy_score, auc, classification_report, confusion_matrix, f1_score,
-                             mean_absolute_error, mean_squared_error, precision_score, r2_score,
-                             recall_score, roc_curve)
+from sklearn.metrics import (accuracy_score, auc, confusion_matrix, f1_score,
+                             mean_absolute_error, mean_squared_error, precision_recall_fscore_support,
+                             precision_score, r2_score, recall_score, roc_curve)
 
 from modules.algorithms.base import CLASSIFICATION
 
@@ -54,11 +54,17 @@ def metrics(task, y_true, y_pred, proba=None, classes=None, positive=None):
 
 
 def report_table(y_true, y_pred, classes):
-    report = classification_report(y_true, y_pred, labels=list(classes), output_dict=True, zero_division=0)
-    rows = [{"Classe": str(c), **report[str(c)]} for c in classes]
-    table = pd.DataFrame(rows).rename(columns={"precision": "Precision", "recall": "Recall",
-                                               "f1-score": "F1-score", "support": "Support"})
-    return table
+    labels = list(classes)
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, zero_division=0
+    )
+    return pd.DataFrame({
+        "Classe": [str(c) for c in labels],
+        "Precision": precision,
+        "Recall": recall,
+        "F1-score": f1,
+        "Support": support,
+    })
 
 
 def confusion(y_true, y_pred, classes):
