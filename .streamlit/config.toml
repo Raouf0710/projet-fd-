@@ -1,0 +1,12 @@
+[server]
+maxUploadSize = 2000
+maxMessageSize = 500
+
+[browser]
+gatherUsageStats = false
+
+[theme.light]
+primaryColor = "#4F46E5"
+
+[theme.dark]
+primaryColor = "#818CF8"

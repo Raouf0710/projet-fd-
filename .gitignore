@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.csv
+*.xlsx
+*.data
+*.arff
+*.pkl
+.streamlit/secrets.toml

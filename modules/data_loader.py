@@ -1,0 +1,283 @@
+"""Import multi-formats avec détection automatique de l'encodage, du séparateur et de l'en-tête."""
+import bz2
+import codecs
+import csv
+import gzip
+import io
+import json
+import lzma
+import os
+import sqlite3
+import tempfile
+import zipfile
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+
+NA_TOKENS = ["", "?", "NA", "N/A", "n/a", "na", "NaN", "nan", "NULL", "null", "None", "#N/A", "#NA"]
+EXCEL = {"xlsx", "xls", "xlsm", "ods"}
+SQLITE = {"db", "sqlite", "sqlite3"}
+COMPRESSED = {"gz": gzip.decompress, "bz2": bz2.decompress, "xz": lzma.decompress}
+
+
+def extension(name):
+    return os.path.splitext(name)[1].lower().lstrip(".")
+
+
+def unpack(name, data, member=None):
+    """Décompresse gz / bz2 / xz / zip et retourne (nom, contenu)."""
+    ext = extension(name)
+    if ext in COMPRESSED:
+        return unpack(os.path.splitext(name)[0], COMPRESSED[ext](data))
+    if ext == "zip":
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = zip_members(data)
+            if not members:
+                raise ValueError("L'archive ZIP ne contient aucun fichier.")
+            chosen = member or members[0]
+            return unpack(chosen, archive.read(chosen))
+    return name, data
+
+
+def zip_members(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return [m for m in archive.namelist()
+                if not m.endswith("/") and not m.startswith("__MACOSX")]
+
+
+def list_choices(name, data):
+    """Feuilles Excel ou tables SQLite disponibles (liste vide pour les autres formats)."""
+    name, data = unpack(name, data)
+    ext = extension(name)
+    if ext in EXCEL:
+        return pd.ExcelFile(io.BytesIO(data)).sheet_names
+    if ext in SQLITE:
+        return _with_sqlite(data, lambda con: [r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','view')")])
+    return []
+
+
+def _with_sqlite(data, action):
+    handle, path = tempfile.mkstemp(suffix=".db")
+    try:
+        with os.fdopen(handle, "wb") as f:
+            f.write(data)
+        con = sqlite3.connect(path)
+        try:
+            return action(con)
+        finally:
+            con.close()
+    finally:
+        os.remove(path)
+
+
+def detect_encoding(data):
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    if data.startswith(codecs.BOM_UTF8):
+        return "utf-8-sig"
+    for encoding in ("utf-8", "cp1252"):
+        decoder = codecs.getincrementaldecoder(encoding)()
+        try:
+            view = memoryview(data)
+            for start in range(0, len(data), 1 << 20):
+                decoder.decode(view[start:start + (1 << 20)])
+            decoder.decode(b"", final=True)
+            return encoding
+        except UnicodeDecodeError:
+            continue
+    return "latin-1"
+
+
+def _sample_lines(data, encoding, limit=100):
+    text = data[:200_000].decode(encoding, errors="ignore")
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[:limit]
+
+
+def _split(line, sep):
+    if sep == r"\s+":
+        return line.split()
+    return next(csv.reader([line], delimiter=sep, skipinitialspace=True))
+
+
+def detect_separator(lines):
+    best, best_score = ",", 0.0
+    # L'ordre compte : à régularité égale, le premier candidat est conservé.
+    for sep in ("\t", ";", "|", ","):
+        counts = Counter(len(_split(line, sep)) for line in lines)
+        fields, frequency = counts.most_common(1)[0]
+        score = frequency / len(lines)
+        if fields > 1 and score > best_score:
+            best, best_score = sep, score
+    if best_score < 0.8:
+        counts = Counter(len(line.split()) for line in lines)
+        fields, frequency = counts.most_common(1)[0]
+        if fields > 1 and frequency / len(lines) > max(best_score, 0.8):
+            return r"\s+"
+    return best
+
+
+def _is_number(token):
+    try:
+        float(token.strip().replace(",", "."))
+        return True
+    except ValueError:
+        return False
+
+
+def _detect_decimal(lines, sep):
+    if sep == ",":
+        return "."
+    tokens = [t.strip() for line in lines[1:] for t in _split(line, sep)]
+    commas = sum(1 for t in tokens if t.count(",") == 1 and _is_number(t))
+    dots = sum(1 for t in tokens if t.count(".") == 1 and _is_number(t))
+    return "," if commas > dots else "."
+
+
+def read_delimited(data, sep=None, encoding=None, header=None, nrows=None):
+    encoding = encoding or detect_encoding(data)
+    lines = _sample_lines(data, encoding)
+    if not lines:
+        raise ValueError("Le fichier est vide.")
+    sep = sep or detect_separator(lines)
+    if header is None:  # détection : une première ligne majoritairement numérique = pas d'en-tête
+        first = _split(lines[0], sep)
+        header = sum(_is_number(t) for t in first) < len(first) / 2
+    options = dict(sep=sep, encoding=encoding, header=0 if header else None, nrows=nrows,
+                   decimal=_detect_decimal(lines, sep), na_values=NA_TOKENS,
+                   skipinitialspace=True)
+    if sep != r"\s+":
+        options["low_memory"] = False
+    notes = []
+    try:
+        df = pd.read_csv(io.BytesIO(data), **options)
+    except pd.errors.ParserError:
+        df = pd.read_csv(io.BytesIO(data), on_bad_lines="skip", **options)
+        notes.append("Certaines lignes mal formées ont été ignorées.")
+    if not header:
+        df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
+    labels = {"\t": "tabulation", r"\s+": "espaces"}
+    notes.insert(0, f"Encodage : {encoding} · séparateur : {labels.get(sep, sep)} · "
+                    f"en-tête : {'oui' if header else 'non'}")
+    return df, notes
+
+
+def read_arff(data):
+    text = data.decode(detect_encoding(data), errors="replace")
+    names, types, rows, in_data = [], [], [], False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("%"):
+            continue
+        if in_data:
+            if line.startswith("{"):
+                raise ValueError("Le format ARFF creux (sparse) n'est pas pris en charge.")
+            rows.append(line)
+        elif line.lower().startswith("@attribute"):
+            rest = line[len("@attribute"):].strip()
+            if rest[0] in "'\"":
+                end = rest.index(rest[0], 1)
+                name, kind = rest[1:end], rest[end + 1:].strip()
+            else:
+                name, kind = rest.split(None, 1)
+            names.append(name)
+            types.append(kind.strip().lower())
+        elif line.lower().startswith("@data"):
+            in_data = True
+    quote = "'" if any("'" in r for r in rows[:100]) else '"'
+    parsed = list(csv.reader(rows, quotechar=quote, skipinitialspace=True))
+    df = pd.DataFrame([r for r in parsed if len(r) == len(names)], columns=names)
+    df = df.apply(lambda s: s.str.strip()).replace(NA_TOKENS, np.nan)
+    for name, kind in zip(names, types):
+        if kind in ("numeric", "real", "integer"):
+            df[name] = pd.to_numeric(df[name], errors="coerce")
+    return df
+
+
+def read_json(data):
+    text = data.decode(detect_encoding(data))
+    try:
+        content = json.loads(text)
+    except json.JSONDecodeError:
+        content = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(content, list):
+        if content and isinstance(content[0], dict):
+            return pd.json_normalize(content)
+        return pd.DataFrame(content)
+    if isinstance(content, dict):
+        for value in content.values():
+            if isinstance(value, list) and value and isinstance(value[0], dict):
+                return pd.json_normalize(value)
+        if all(isinstance(v, (list, dict)) for v in content.values()):
+            return pd.DataFrame(content)
+        return pd.json_normalize(content)
+    raise ValueError("Structure JSON non tabulaire.")
+
+
+def tidy(df):
+    """Noms de colonnes uniques, cellules complexes converties en texte, marqueurs de vide unifiés."""
+    names, seen = [], set()
+    for i, column in enumerate(df.columns):
+        base = str(column).strip() or f"col_{i + 1}"
+        name, n = base, 1
+        while name in seen:
+            n += 1
+            name = f"{base}_{n}"
+        seen.add(name)
+        names.append(name)
+    df.columns = names
+    for column in df.columns:
+        s = df[column]
+        if isinstance(s.dtype, pd.CategoricalDtype):
+            s = s.astype(object)
+        if s.dtype == object or pd.api.types.is_string_dtype(s):
+            s = s.astype(object).map(
+                lambda v: str(v) if isinstance(v, (list, dict, set, tuple, bytes)) else
+                (v.strip() if isinstance(v, str) else v))
+            s = s.mask(s.isin(NA_TOKENS), np.nan).infer_objects()
+        df[column] = s
+    empty = [c for c in df.columns if c.startswith("Unnamed") and df[c].isna().all()]
+    return df.drop(columns=empty).reset_index(drop=True)
+
+
+def load_dataset(name, data, sep=None, encoding=None, header=None, nrows=None, choice=None, member=None):
+    """Point d'entrée unique : retourne (DataFrame, liste d'informations)."""
+    name, data = unpack(name, data, member)
+    ext = extension(name)
+    notes = []
+    if ext in EXCEL:
+        df = pd.read_excel(io.BytesIO(data), sheet_name=choice or 0, nrows=nrows,
+                           header=None if header is False else 0, na_values=NA_TOKENS)
+        if header is False:
+            df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
+    elif ext in SQLITE:
+        table = (choice or list_choices(name, data)[0]).replace('"', '""')
+        limit = f" LIMIT {int(nrows)}" if nrows else ""
+        df = _with_sqlite(data, lambda con: pd.read_sql(f'SELECT * FROM "{table}"{limit}', con))
+    elif ext in ("json", "jsonl", "ndjson"):
+        df = read_json(data)
+    elif ext == "parquet":
+        df = pd.read_parquet(io.BytesIO(data))
+    elif ext == "feather":
+        df = pd.read_feather(io.BytesIO(data))
+    elif ext == "arff":
+        df = read_arff(data)
+    elif ext == "dta":
+        df = pd.read_stata(io.BytesIO(data))
+    elif ext in ("sas7bdat", "xpt"):
+        df = pd.read_sas(io.BytesIO(data), format="sas7bdat" if ext == "sas7bdat" else "xport",
+                         encoding="latin-1")
+    elif ext == "xml":
+        df = pd.read_xml(io.BytesIO(data))
+    else:  # csv, tsv, txt, data et toute autre extension : fichier texte délimité
+        if b"\x00" in data[:4096] and not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            raise ValueError(f"Format « .{ext} » non pris en charge : ce n'est pas un tableau de données.")
+        df, notes = read_delimited(data, sep, encoding, header, nrows)
+    if nrows:
+        df = df.head(nrows)
+    df = tidy(df)
+    if df.empty or df.shape[1] == 0:
+        raise ValueError("Aucune donnée trouvée dans le fichier.")
+    return df, notes
