@@ -28,7 +28,7 @@ class Algorithm(ABC):
 
     def details(self, pipeline, task):
         """Éléments propres à l'algorithme : liste de (type, titre, contenu).
-        Types : « table », « code », « graph » (DOT), « text », « importance »."""
+        Types : « table », « code », « graph » (DOT), « text », « importance », « figure »."""
         return []
 
 

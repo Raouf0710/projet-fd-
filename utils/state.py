@@ -25,6 +25,12 @@ def flash(kind, message):
     st.session_state.flash.append((kind, message))
 
 
+def _drop_prefixes(*prefixes):
+    for key in list(st.session_state.keys()):
+        if str(key).startswith(prefixes):
+            del st.session_state[key]
+
+
 def invalidate():
     """Les anciens résultats ne sont plus comparables après un changement de données."""
     if st.session_state.results:
@@ -33,13 +39,12 @@ def invalidate():
     st.session_state.signature = None
     st.session_state.ksearch = None
     st.session_state.pdf = None
+    _drop_prefixes("_pred_", "obs_", "export_", "_pdf_")
     st.session_state.version = uuid.uuid4().hex
 
 
 def set_dataset(df, name, notes):
-    for key in list(st.session_state.keys()):
-        if str(key).startswith("w_"):
-            del st.session_state[key]
+    _drop_prefixes("w_", "_pred_", "obs_", "export_", "_pdf_")
     st.session_state.results = {}
     invalidate()
     st.session_state.update(raw=df, data=df, name=name, notes=notes, steps=[], log=[], dropped_history=set())

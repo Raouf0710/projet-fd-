@@ -96,6 +96,8 @@ def as_text(s):
 def _numbers(s, strict):
     values = da.to_number(s)
     if strict:
+        if da.is_numeric(s) and not pd.api.types.is_bool_dtype(s):
+            return values
         if values.notna().sum() == 0:
             raise ValueError(f"La colonne « {s.name} » n'est pas numérique.")
         if values.notna().sum() < s.notna().sum():
@@ -149,16 +151,20 @@ def _fit_series(s, step):
     """Apprend les paramètres d'une transformation sur une série."""
     op, column, params = step["op"], step["column"], step["params"]
     if op in ("impute_mean", "impute_median"):
-        values = _numbers(s, True)
+        values = _numbers(s, True).dropna()
+        if values.empty:
+            raise ValueError(f"« {column} » ne contient aucune valeur numérique finie.")
         return {"fill": values.mean() if op == "impute_mean" else values.median(), "numeric": True}
     if op == "impute_mode":
-        mode = s.mode(dropna=True)
+        numeric = da.is_numeric(s) and not pd.api.types.is_bool_dtype(s)
+        base = da.to_number(s) if numeric else s
+        mode = base.mode(dropna=True)
         if mode.empty:
             raise ValueError(f"« {column} » est entièrement vide : aucun mode.")
-        return {"fill": mode.iloc[0], "numeric": da.is_numeric(s)}
+        return {"fill": mode.iloc[0], "numeric": numeric}
     if op == "impute_constant":
         value = str(params["value"])
-        if da.is_numeric(s):
+        if da.is_numeric(s) and not pd.api.types.is_bool_dtype(s):
             number = pd.to_numeric(value.replace(",", "."), errors="coerce")
             if pd.isna(number):
                 raise ValueError(f"« {column} » est numérique : la constante doit être un nombre.")
@@ -167,6 +173,8 @@ def _fit_series(s, step):
     if op in ("minmax", "zscore", "decimal_scaling", "robust", "cap_outliers_iqr", "log1p",
               "discretize", "smoothing"):
         values = _numbers(s, True).dropna()
+        if values.empty:
+            raise ValueError(f"« {column} » ne contient aucune valeur numérique finie.")
         if op == "minmax":
             if params["new_max"] <= params["new_min"]:
                 raise ValueError("Le nouveau maximum doit dépasser le nouveau minimum.")
@@ -178,10 +186,15 @@ def _fit_series(s, step):
             q1, q3 = values.quantile([0.25, 0.75])
             return {"center": values.median(), "scale": (q3 - q1) or 1.0}
         if op == "decimal_scaling":
-            top, power = values.abs().max(), 0
-            while top / 10 ** power >= 1:
-                power += 1
-            return {"center": 0.0, "scale": float(10 ** power)}
+            top = float(values.abs().max())
+            scale = 1.0
+            while top / scale >= 1.0:
+                next_scale = scale * 10.0
+                if not np.isfinite(next_scale):
+                    scale = 1e308
+                    break
+                scale = next_scale
+            return {"center": 0.0, "scale": scale}
         if op == "cap_outliers_iqr":
             low, high = _bounds(values, params["factor"])
             return {"low": low, "high": high}
@@ -463,12 +476,15 @@ class RecipeTransformer(TransformerMixin, BaseEstimator):
         self.fitted_ = []
         for idx, step in enumerate(self.steps):
             column = step["column"]
-            if column not in cols:
+            if OPERATIONS[step["op"]]["row"] or column not in cols:
                 continue
             try:
                 state = _fit_series(cols[column], step)
-            except ValueError:
-                # Cas limite d'un échantillon d'apprentissage (ex. colonne vide dans un pli).
+            except ValueError as err:
+                msg = str(err)
+                # Laisse passer uniquement les cas limites d'un pli (colonne vide, constante ou modalités absentes).
+                if any(k in msg for k in ("valeurs positives", "existe déjà", "doit dépasser")):
+                    raise
                 continue
             if step["op"] in ("drop_column", "datetime_parts", "onehot", "binary_encode") or last_use[column] > idx:
                 cols = _apply_cols_step(cols, step, state)
@@ -557,21 +573,23 @@ def auto_steps(df, target=None, normalization="minmax", cap_outliers=False,
                 add_col("to_numeric", column)
                 s = cols[column]
                 numeric = True
-        unique = s.nunique()
-        if unique <= 1:
+        unique = da.to_number(s).nunique() if numeric else s.nunique()
+        if unique <= 1 or (numeric and da.to_number(s).isna().mean() > max_missing):
             add_col("drop_column", column)
         elif numeric:
-            if s.isna().any():
+            if da.to_number(s).isna().any():
                 if unique <= 10:
                     add_col("impute_mode", column)
-                elif abs(s.skew()) > 1:
+                elif abs(da.to_number(s).skew()) > 1:
                     add_col("impute_median", column)
                 else:
                     add_col("impute_mean", column)
             if unique > 10 and cap_outliers:
                 add_col("cap_outliers_iqr", column)
+                s = cols[column]
+                unique = da.to_number(s).nunique()
             already_unit = (normalization == "minmax" and unique <= 2
-                            and set(s.dropna().unique()) <= {0, 1})
+                            and set(da.to_number(s).dropna().unique()) <= {0, 1})
             if normalization != "none" and not already_unit:
                 add_col(normalization, column)
         else:
@@ -585,11 +603,13 @@ def auto_steps(df, target=None, normalization="minmax", cap_outliers=False,
             if encode:
                 values = as_text(s).dropna().unique()
                 order = da.known_order(values)
+                existing_other = set(cols) - {column}
+                onehot_clash = any(f"{column}={v}" in existing_other for v in values)
                 if len(values) <= 2:
                     add_col("label_encode", column)
                 elif order:
                     add_col("ordinal_encode", column, order=",".join(order))
-                elif len(values) <= 15:
+                elif len(values) <= 15 and not onehot_clash:
                     add_col("onehot", column)
                 else:
                     add_col("frequency_encode", column)

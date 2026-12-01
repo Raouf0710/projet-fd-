@@ -30,7 +30,7 @@ def best(comparison, metric):
     if values.isna().all():
         return []
     top = values.min() if metric in LOWER_IS_BETTER else values.max()
-    return comparison.loc[np.isclose(values, top), "Algorithme"].tolist()
+    return comparison.loc[np.isclose(values, top, rtol=1e-12, atol=1e-12), "Algorithme"].tolist()
 
 
 def highlighted(comparison, metrics):
@@ -38,7 +38,7 @@ def highlighted(comparison, metrics):
 
     def mark(column):
         top = column.min() if column.name in LOWER_IS_BETTER else column.max()
-        return [style if np.isclose(v, top) else "" for v in column]
+        return [style if np.isclose(v, top, rtol=1e-12, atol=1e-12) else "" for v in column]
 
     numbers = comparison.columns.drop("Algorithme")
     return comparison.style.apply(mark, subset=metrics).format("{:.4f}", subset=numbers, na_rep="—")

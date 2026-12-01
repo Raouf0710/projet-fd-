@@ -67,9 +67,19 @@ else:
             current.add(col)
     st.session_state[features_key] = [c for c in candidates if c in current]
 st.session_state[prev_dropped_key] = set(dropped)
-features = st.multiselect("Variables explicatives", candidates, key=features_key, disabled=busy, persist_state="session",
-                          help="Les identifiants, textes libres et colonnes constantes sont exclus par défaut. "
-                               "Les opérations de prétraitement sont appliquées automatiquement.")
+if len(candidates) > 30:
+    n_sel = len(st.session_state[features_key])
+    with st.expander(f"Variables explicatives ({n_sel} / {len(candidates)} sélectionnées)", expanded=False):
+        features = st.multiselect(
+            "Variables explicatives", candidates, key=features_key, disabled=busy,
+            persist_state="session", label_visibility="collapsed",
+            help="Les identifiants, textes libres et colonnes constantes sont exclus par défaut. "
+                 "Les opérations de prétraitement sont appliquées automatiquement.",
+        )
+else:
+    features = st.multiselect("Variables explicatives", candidates, key=features_key, disabled=busy, persist_state="session",
+                              help="Les identifiants, textes libres et colonnes constantes sont exclus par défaut. "
+                                   "Les opérations de prétraitement sont appliquées automatiquement.")
 expanded = list(dict.fromkeys(
     s["column"] for s in steps
     if s["op"] in ("onehot", "binary_encode", "datetime_parts") and s["column"] in candidates

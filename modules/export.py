@@ -26,7 +26,9 @@ def csv_bytes(df):
 
 
 def test_predictions(result):
-    table = pd.DataFrame({"Ligne": result["y_test"].index + 1, "Réel": result["y_test"].values,
+    idx = result["y_test"].index
+    line_num = (idx + 1) if pd.api.types.is_integer_dtype(idx) else np.arange(1, len(idx) + 1)
+    table = pd.DataFrame({"Ligne": line_num, "Réel": result["y_test"].values,
                           "Prédit": result["y_pred"]})
     if result["proba"] is not None:
         for i, label in enumerate(result["classes"]):

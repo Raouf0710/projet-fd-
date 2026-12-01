@@ -59,13 +59,13 @@ with tab_single:
             st.session_state.pop("_pred_single_last", None)
             st.error(f"Prédiction impossible : {error}")
         else:
-            st.session_state._pred_single_last = (version, key, dict(values), predicted, probabilities)
+            st.session_state._pred_single_last = (st.session_state.signature, key, id(result), dict(values), predicted, probabilities)
 
     last = st.session_state.get("_pred_single_last")
-    if last and last[0] == version and last[1] == key:
+    if last and last[0] == st.session_state.signature and last[1] == key and last[2] == id(result):
         current = {f["name"]: store[f["name"]] for f in schema}
-        if last[2] == current:
-            _, _, _, predicted, probabilities = last
+        if last[3] == current:
+            _, _, _, _, predicted, probabilities = last
             text = f"{predicted:.4f}" if probabilities is None else str(predicted)
             st.success(f"Prédiction de **{result['target']}** : **{text}**")
             if probabilities is not None:
@@ -136,7 +136,7 @@ with tab_batch:
     )
     if batch_file is not None:
         content = batch_file.getvalue()
-        cache_id = (st.session_state.signature, key, batch_file.name, hashlib.sha1(content).digest())
+        cache_id = (st.session_state.signature, key, id(result), batch_file.name, hashlib.sha1(content).digest())
         cached = st.session_state.get("_pred_batch_cache")
         if cached and cached[0] == cache_id:
             pred_df, csv_data = cached[1], cached[2]

@@ -15,13 +15,15 @@ LOWER_IS_BETTER = {"MAE", "MSE", "RMSE"}
 def average_options(classes, positive):
     """Binaire : métriques sur la classe positive ; multi-classes : moyenne pondérée."""
     if len(classes) == 2:
-        return {"average": "binary", "pos_label": positive}
+        pos = positive if positive in classes else classes[-1]
+        return {"average": "binary", "pos_label": pos}
     return {"average": "weighted"}
 
 
 def roc_curves(y_true, proba, classes, positive):
     """Courbes ROC : classe positive en binaire, one-vs-rest en multi-classes."""
-    targets = [positive] if len(classes) == 2 else list(classes)
+    pos = positive if positive in classes else classes[-1]
+    targets = [pos] if len(classes) == 2 else list(classes)
     y_true = np.asarray(y_true)
     curves = []
     for label in targets:

@@ -12,6 +12,8 @@ def input_schema(df_raw, features, limit=200):
     for column in features:
         s = df_raw[column]
         values = s.dropna()
+        if da.is_numeric(s) and not pd.api.types.is_bool_dtype(s):
+            values = values.replace([np.inf, -np.inf], np.nan).dropna()
         if not pd.api.types.is_bool_dtype(s) and not pd.api.types.is_datetime64_any_dtype(s) and len(values):
             numbers = da.to_number(values)
             if da.is_numeric(s) or numbers.notna().mean() >= pp.MIXED_THRESHOLD:
@@ -40,20 +42,32 @@ def input_schema(df_raw, features, limit=200):
     return schema
 
 
+def _predict_classification(pipeline, frame, classes):
+    ordered = list(classes) if classes else list(pipeline.classes_)
+    raw = pipeline.predict_proba(frame)
+    index = {label: i for i, label in enumerate(pipeline.classes_)}
+    proba = np.zeros((len(frame), len(ordered)))
+    for j, label in enumerate(ordered):
+        if label in index:
+            proba[:, j] = raw[:, index[label]]
+    preds = np.asarray([ordered[i] for i in np.argmax(proba, axis=1)], dtype=object)
+    return ordered, preds, proba
+
+
 def predict(result, values):
     """values : {colonne: valeur ou None}. Retourne (prédiction, probabilités ou None)."""
     row = {}
     for column in result["features"]:
         value = values.get(column)
-        row[column] = [np.nan if value is None or value == "" else value]
+        missing = pd.isna(value) or (isinstance(value, str) and value == "")
+        row[column] = [np.nan if missing else value]
     frame = pd.DataFrame(row)
     pipeline = result["pipeline"]
-    prediction = pipeline.predict(frame)[0]
-    probabilities = None
     if result["task"] == CLASSIFICATION:
-        probabilities = pd.DataFrame({"Classe": [str(c) for c in pipeline.classes_],
-                                      "Probabilité": pipeline.predict_proba(frame)[0]})
-    return prediction, probabilities
+        ordered, preds, proba = _predict_classification(pipeline, frame, result.get("classes"))
+        probabilities = pd.DataFrame({"Classe": [str(c) for c in ordered], "Probabilité": proba[0]})
+        return preds[0], probabilities
+    return pipeline.predict(frame)[0], None
 
 
 def predict_batch(result, df):
@@ -68,14 +82,13 @@ def predict_batch(result, df):
         raise ValueError("Le fichier ne contient aucune ligne à prédire.")
     frame = df[features]
     pipeline = result["pipeline"]
-    pred_cols = {"Prédiction": pipeline.predict(frame)}
     if result["task"] == CLASSIFICATION:
-        proba = pipeline.predict_proba(frame)
-        classes = list(pipeline.classes_)
-        indices = {c: i for i, c in enumerate(classes)}
-        ordered = [c for c in (result.get("classes") or classes) if c in indices] or classes
-        for label in ordered:
-            pred_cols[f"P({label})"] = proba[:, indices[label]]
+        ordered, preds, proba = _predict_classification(pipeline, frame, result.get("classes"))
+        pred_cols = {"Prédiction": preds}
+        for j, label in enumerate(ordered):
+            pred_cols[f"P({label})"] = proba[:, j]
+    else:
+        pred_cols = {"Prédiction": pipeline.predict(frame)}
     overlap = [c for c in pred_cols if c in df.columns]
     base = df.drop(columns=overlap) if overlap else df
     return pd.concat([base, pd.DataFrame(pred_cols, index=df.index)], axis=1)

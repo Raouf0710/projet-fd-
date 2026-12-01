@@ -7,7 +7,7 @@ cards = [
     ("1. Import", "CSV, Excel, JSON, ARFF, Parquet, SQLite…"),
     ("2. Analyse", "Types des variables, statistiques, graphiques"),
     ("3. Prétraitement", "Automatique ou manuel, colonne par colonne"),
-    ("4. Modélisation", "K-NN, Naive Bayes, C4.5, CART, régression"),
+    ("4. Modélisation", "K-NN, Naive Bayes, C4.5, CART, régressions, MLP"),
     ("5. Résultats", "Métriques, matrice de confusion, ROC"),
     ("6. Comparaison", "Tableau, graphiques, meilleur algorithme"),
     ("7. Prédiction", "Tester une nouvelle observation"),

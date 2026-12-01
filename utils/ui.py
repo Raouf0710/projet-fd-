@@ -59,10 +59,11 @@ def param_widgets(params, prefix, disabled=False, defaults=None):
                 values[p.name] = st.text_input(**common)
             else:
                 cast = int if p.kind == "int" else float
+                step = p.step if p.step is not None else (1 if p.kind == "int" else 0.01)
+                fmt = p.fmt if p.fmt is not None else ("%d" if p.kind == "int" else "%.3f")
                 values[p.name] = st.number_input(
                     min_value=cast(p.minimum), max_value=cast(p.maximum),
-                    step=1 if p.kind == "int" else 0.01,
-                    format="%d" if p.kind == "int" else "%.3f", **common)
+                    step=cast(step), format=fmt, **common)
     return values
 
 
@@ -81,3 +82,5 @@ def details(items):
         elif kind == "importance":
             top = content.head(20).iloc[::-1]
             st.bar_chart(pd.DataFrame(top), x="Variable", y="Importance", horizontal=True, sort=False)
+        elif kind == "figure":
+            st.plotly_chart(content)

@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import warnings
 import zipfile
 from collections import Counter
 
@@ -26,36 +27,56 @@ def extension(name):
     return os.path.splitext(name)[1].lower().lstrip(".")
 
 
-def unpack(name, data, member=None):
-    """Décompresse gz / bz2 / xz / zip et retourne (nom, contenu)."""
+def _unpack_raw(name, data, member=None):
     ext = extension(name)
     if ext in COMPRESSED:
         return unpack(os.path.splitext(name)[0], COMPRESSED[ext](data))
     if ext == "zip":
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            members = zip_members(data)
+            members = [m for m in archive.namelist()
+                       if not m.endswith("/") and not m.startswith("__MACOSX")]
             if not members:
                 raise ValueError("L'archive ZIP ne contient aucun fichier.")
             chosen = member or members[0]
+            if chosen not in members:
+                raise ValueError(f"Fichier « {chosen} » introuvable dans l'archive ZIP.")
             return unpack(chosen, archive.read(chosen))
     return name, data
 
 
+def unpack(name, data, member=None):
+    """Décompresse gz / bz2 / xz / zip et retourne (nom, contenu)."""
+    try:
+        return _unpack_raw(name, data, member)
+    except ValueError:
+        raise
+    except (zipfile.BadZipFile, OSError, EOFError, lzma.LZMAError, KeyError) as error:
+        raise ValueError(f"Archive ou fichier compressé invalide ou corrompu ({error}).") from error
+
+
 def zip_members(data):
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        return [m for m in archive.namelist()
-                if not m.endswith("/") and not m.startswith("__MACOSX")]
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return [m for m in archive.namelist()
+                    if not m.endswith("/") and not m.startswith("__MACOSX")]
+    except (zipfile.BadZipFile, OSError) as error:
+        raise ValueError(f"Archive ZIP invalide ou corrompue ({error}).") from error
 
 
 def list_choices(name, data):
     """Feuilles Excel ou tables SQLite disponibles (liste vide pour les autres formats)."""
     name, data = unpack(name, data)
     ext = extension(name)
-    if ext in EXCEL:
-        return pd.ExcelFile(io.BytesIO(data)).sheet_names
-    if ext in SQLITE:
-        return _with_sqlite(data, lambda con: [r[0] for r in con.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table','view')")])
+    try:
+        if ext in EXCEL:
+            return pd.ExcelFile(io.BytesIO(data)).sheet_names
+        if ext in SQLITE:
+            return _with_sqlite(data, lambda con: [r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view')")])
+    except ValueError:
+        raise
+    except (sqlite3.Error, OSError, zipfile.BadZipFile) as error:
+        raise ValueError(f"Impossible d'inspecter le fichier ({error}).") from error
     return []
 
 
@@ -148,14 +169,20 @@ def read_delimited(data, sep=None, encoding=None, header=None, nrows=None):
         header = sum(_is_number(t) for t in first) < len(first) / 2
     options = dict(sep=sep, encoding=encoding, header=0 if header else None, nrows=nrows,
                    decimal=_detect_decimal(lines, sep), na_values=NA_TOKENS,
-                   skipinitialspace=True)
+                   skipinitialspace=True, index_col=False)
     if sep != r"\s+":
         options["low_memory"] = False
     notes = []
     try:
-        df = pd.read_csv(io.BytesIO(data), **options)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", pd.errors.ParserWarning)
+            df = pd.read_csv(io.BytesIO(data), **options)
+        if any(issubclass(w.category, pd.errors.ParserWarning) for w in caught):
+            notes.append("Certaines valeurs excédentaires en fin de ligne ont été ignorées.")
     except pd.errors.ParserError:
-        df = pd.read_csv(io.BytesIO(data), on_bad_lines="skip", **options)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.ParserWarning)
+            df = pd.read_csv(io.BytesIO(data), on_bad_lines="skip", **options)
         notes.append("Certaines lignes mal formées ont été ignorées.")
     if not header:
         df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
@@ -245,11 +272,13 @@ def read_arff(data):
     numeric_mask = [k in ("numeric", "real", "integer") for k in types]
     str_dtypes = {i: str for i, is_num in enumerate(numeric_mask) if not is_num}
     try:
-        df = pd.read_csv(
-            io.StringIO(body), header=None, names=list(range(len(names))),
-            na_values=NA_TOKENS, skipinitialspace=True, quotechar=quote,
-            dtype=str_dtypes or None, on_bad_lines="skip", low_memory=False,
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.ParserWarning)
+            df = pd.read_csv(
+                io.StringIO(body), header=None, names=list(range(len(names))),
+                na_values=NA_TOKENS, skipinitialspace=True, quotechar=quote,
+                dtype=str_dtypes or None, on_bad_lines="skip", low_memory=False, index_col=False,
+            )
     except pd.errors.ParserError:
         parsed = list(csv.reader(rows, quotechar=quote, skipinitialspace=True))
         df = pd.DataFrame([r for r in parsed if len(r) == len(names)], columns=list(range(len(names))))
@@ -275,11 +304,22 @@ def read_json(data):
             return pd.json_normalize(content)
         return pd.DataFrame(content)
     if isinstance(content, dict):
+        if "data" in content and "columns" in content and isinstance(content["data"], list):
+            idx = content.get("index")
+            return pd.DataFrame(
+                content["data"],
+                columns=content["columns"],
+                index=idx if isinstance(idx, list) and len(idx) == len(content["data"]) else None,
+            )
         for value in content.values():
             if isinstance(value, list) and value and isinstance(value[0], dict):
                 return pd.json_normalize(value)
-        if all(isinstance(v, (list, dict)) for v in content.values()):
+        if content and all(isinstance(v, list) for v in content.values()):
             return pd.DataFrame(content)
+        if content and all(isinstance(v, dict) for v in content.values()):
+            keys = [set(v.keys()) for v in content.values()]
+            if len(keys) > 1 and all(k == keys[0] for k in keys[1:]) and keys[0]:
+                return pd.DataFrame(content)
         return pd.json_normalize(content)
     raise ValueError("Structure JSON non tabulaire.")
 
@@ -316,43 +356,55 @@ def load_dataset(name, data, sep=None, encoding=None, header=None, nrows=None, c
     name, data = unpack(name, data, member)
     ext = extension(name)
     notes = []
-    if ext in EXCEL:
-        df = pd.read_excel(io.BytesIO(data), sheet_name=choice or 0, nrows=nrows,
-                           header=None if header is False else 0, na_values=NA_TOKENS)
-        if header is False:
-            df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
-    elif ext in SQLITE:
-        if not choice:
-            choices = list_choices(name, data)
-            if not choices:
-                raise ValueError("La base SQLite ne contient aucune table ni vue.")
-            choice = choices[0]
-        table = choice.replace('"', '""')
-        limit = f" LIMIT {int(nrows)}" if nrows else ""
-        df = _with_sqlite(data, lambda con: pd.read_sql(f'SELECT * FROM "{table}"{limit}', con))
-    elif ext in ("json", "jsonl", "ndjson"):
-        df = read_json(data)
-    elif ext == "parquet":
-        df = pd.read_parquet(io.BytesIO(data))
-    elif ext == "feather":
-        df = pd.read_feather(io.BytesIO(data))
-    elif ext == "arff":
-        df = read_arff(data)
-    elif ext == "dta":
-        df = pd.read_stata(io.BytesIO(data))
-    elif ext in ("sas7bdat", "xpt"):
-        df = pd.read_sas(io.BytesIO(data), format="sas7bdat" if ext == "sas7bdat" else "xport",
-                         encoding=encoding or "latin-1")
-    elif ext == "xml":
-        xml_opts = {"encoding": encoding} if encoding else {}
-        try:
-            df = pd.read_xml(io.BytesIO(data), **xml_opts)
-        except LookupError:
-            df = pd.read_xml(io.BytesIO(data), parser="etree", **xml_opts)
-    else:  # csv, tsv, txt, data et toute autre extension : fichier texte délimité
-        if b"\x00" in data[:4096] and not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-            raise ValueError(f"Format « .{ext} » non pris en charge : ce n'est pas un tableau de données.")
-        df, notes = read_delimited(data, sep, encoding, header, nrows)
+    try:
+        if ext in EXCEL:
+            df = pd.read_excel(io.BytesIO(data), sheet_name=choice or 0, nrows=nrows,
+                               header=None if header is False else 0, na_values=NA_TOKENS)
+            if header is False:
+                df.columns = [f"col_{i + 1}" for i in range(df.shape[1])]
+        elif ext in SQLITE:
+            if not choice:
+                choices = list_choices(name, data)
+                if not choices:
+                    raise ValueError("La base SQLite ne contient aucune table ni vue.")
+                choice = choices[0]
+            table = choice.replace('"', '""')
+            limit = f" LIMIT {int(nrows)}" if nrows else ""
+            df = _with_sqlite(data, lambda con: pd.read_sql(f'SELECT * FROM "{table}"{limit}', con))
+        elif ext in ("json", "jsonl", "ndjson"):
+            df = read_json(data)
+        elif ext == "parquet":
+            df = pd.read_parquet(io.BytesIO(data))
+        elif ext == "feather":
+            df = pd.read_feather(io.BytesIO(data))
+        elif ext == "arff":
+            df = read_arff(data)
+        elif ext == "dta":
+            df = pd.read_stata(io.BytesIO(data))
+        elif ext in ("sas7bdat", "xpt"):
+            df = pd.read_sas(io.BytesIO(data), format="sas7bdat" if ext == "sas7bdat" else "xport",
+                             encoding=encoding or "latin-1")
+        elif ext == "xml":
+            if encoding is None:
+                match = re.match(rb'^\s*<\?xml[^>]*encoding=["\']([^"\']+)["\']', data[:200], re.I)
+                encoding = match.group(1).decode("ascii", errors="ignore") if match else detect_encoding(data)
+            xml_opts = {"encoding": encoding}
+            try:
+                df = pd.read_xml(io.BytesIO(data), **xml_opts)
+            except LookupError:
+                df = pd.read_xml(io.BytesIO(data), parser="etree", **xml_opts)
+        else:  # csv, tsv, txt, data et toute autre extension : fichier texte délimité
+            if b"\x00" in data[:4096] and not data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                raise ValueError(f"Format « .{ext} » non pris en charge : ce n'est pas un tableau de données.")
+            df, notes = read_delimited(data, sep, encoding, header, nrows)
+    except ValueError:
+        raise
+    except (OSError, UnicodeDecodeError, sqlite3.Error, pd.errors.DatabaseError,
+            zipfile.BadZipFile, KeyError, Exception) as error:
+        if ext in ("dta", "xml", "sqlite", "db", "sqlite3", "xlsx", "xls", "xlsm", "ods",
+                   "parquet", "feather", "sas7bdat", "xpt") or isinstance(error, (sqlite3.Error, pd.errors.DatabaseError, OSError, UnicodeDecodeError)):
+            raise ValueError(f"Impossible de lire le fichier « {name} » ({error}).") from error
+        raise
     if nrows:
         df = df.head(nrows)
     df = tidy(df)

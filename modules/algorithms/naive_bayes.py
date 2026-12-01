@@ -114,7 +114,8 @@ class NaiveBayes(Algorithm):
             Param("alpha", "Lissage alpha (Laplace)", "float", 1.0, 0.01, 10.0,
                   help="Utilisé par les variantes multinomiale et catégorielle."),
             Param("var_smoothing", "Lissage variance (Gaussien)", "float", 1e-5, 1e-9, 1.0,
-                  help="Part de variance maximale ajoutée pour stabiliser la loi normale (ex. 0.001 sur pixels)."),
+                  help="Part de variance maximale ajoutée pour stabiliser la loi normale (ex. 0.001 sur pixels).",
+                  step=1e-5, fmt="%.6f"),
         ]
 
     def build(self, params, task, seed):
@@ -155,7 +156,8 @@ class NaiveBayes(Algorithm):
                 values, title = model.model_.theta_, "Moyenne de chaque variable par classe"
             else:
                 values, title = np.exp(model.model_.feature_log_prob_), "P(variable | classe)"
-            table = pd.DataFrame(values.T, columns=classes)
+            headers = [f"Classe {c}" for c in classes] if "Variable" in classes else classes
+            table = pd.DataFrame(values.T, columns=headers)
             table.insert(0, "Variable", names)
             items.append(("table", title, table))
         return items

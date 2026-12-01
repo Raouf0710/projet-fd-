@@ -56,7 +56,10 @@ def parse_dates(s):
     year_first = first.str.match(r"^\s*\d{4}").mean() > 0.5 if len(first) else True
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return pd.to_datetime(text, errors="coerce", format="mixed", dayfirst=not year_first)
+        try:
+            return pd.to_datetime(text, errors="coerce", format="mixed", dayfirst=not year_first)
+        except ValueError:
+            return pd.to_datetime(text, errors="coerce", format="mixed", dayfirst=not year_first, utc=True)
 
 
 def known_order(values):
@@ -81,11 +84,14 @@ def column_type(s):
     if unique == 2:
         return BINARY, "2 modalités"
     if is_numeric(s):
-        integers = bool(np.all(np.mod(values.to_numpy(dtype="float64"), 1) == 0))
-        if integers and unique == n and n > 20:
+        finite = values.replace([np.inf, -np.inf], np.nan).dropna()
+        if finite.empty:
+            return CONSTANT, "valeurs infinies uniquement"
+        integers = bool(np.all(np.mod(finite.to_numpy(dtype="float64"), 1) == 0))
+        if integers and finite.nunique() == len(values) and n > 20:
             name = str(s.name)
             named = re.search(r"(?i:(^|[_ ])(id|index)($|[_ ])|^unnamed)|Id$|ID$", name)
-            if named or name.lower() in ("id", "index") or bool((values.diff().dropna() == 1).all()):
+            if named or name.lower() in ("id", "index") or bool((finite.diff().dropna() == 1).all()):
                 return ID, "valeurs toutes différentes"
         return (NUM_DISC, "entiers") if integers else (NUM_CONT, "")
     ratio = to_number(values).notna().mean()
@@ -125,9 +131,15 @@ def profile(df):
     return pd.DataFrame(rows)
 
 
+def _has_finite(s):
+    if isinstance(s.dtype, np.dtype) and np.issubdtype(s.dtype, np.floating):
+        return bool(np.isfinite(s.to_numpy(copy=False)).any())
+    return bool(s.replace([np.inf, -np.inf], np.nan).notna().any())
+
+
 def numeric_columns(df):
     return [c for c in df.columns
-            if is_numeric(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+            if is_numeric(df[c]) and not pd.api.types.is_bool_dtype(df[c]) and _has_finite(df[c])]
 
 
 def numeric_stats(df):

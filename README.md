@@ -59,6 +59,7 @@ projet-fd-/
 │       ├── base.py         interface commune
 │       ├── params.py       description des paramètres
 │       ├── knn.py  naive_bayes.py  c45.py  cart.py  regression.py
+│       └── multiple_regression.py  mlp.py
 ├── pages/                  une page Streamlit par module
 ├── tests/                  tests unitaires et d'intégration (unittest)
 └── utils/
@@ -108,6 +109,8 @@ Principe : `pages/` affiche, `modules/` calcule, `utils/state.py` garde l'état 
   pondérées, élagage pessimiste.
 - **CART** : scikit-learn (Gini ou entropie ; erreur quadratique en régression).
 - **Régression** : logistique si la cible est une classe, linéaire si elle est numérique.
+- **Régression linéaire multiple** : OLS (avec erreurs standard, statistiques *t* et *p*-valeurs), Ridge (L2) et Lasso (L1) avec calcul du R² et du R² ajusté.
+- **Réseau de neurones (MLP)** : perceptron multi-couches (classification et régression) avec architectures configurables, activations (ReLU, Tanh, Sigmoïde), optimiseurs (Adam, SGD, L-BFGS), régularisation L2, arrêt anticipé (early stopping), courbe d'apprentissage et normalisation automatique de la cible en régression.
 - **Métriques** : classe positive en binaire ; moyenne pondérée et ROC one-vs-rest en multi-classes.
 
 ## 5. Ajouter un algorithme

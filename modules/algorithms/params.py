@@ -12,3 +12,5 @@ class Param:
     maximum: float = None
     options: list = None
     help: str = None
+    step: float = None
+    fmt: str = None

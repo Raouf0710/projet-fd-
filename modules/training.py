@@ -93,6 +93,7 @@ class Dataset:
     classes: list
     steps: list
     warnings: list
+    positive: str = None
 
 
 def default_task(s):
@@ -163,7 +164,7 @@ def prepare(df_raw, df_prepared, steps, config):
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=config.test_size, random_state=config.seed, stratify=stratify)
 
-    classes = None
+    classes, positive = None, config.positive
     if config.task == CLASSIFICATION:
         classes = class_labels(y_train)
         if len(classes) < 2:
@@ -172,12 +173,12 @@ def prepare(df_raw, df_prepared, steps, config):
         if unseen.any():
             X_test, y_test = X_test[~unseen], y_test[~unseen]
             notes.append(f"{unseen.sum()} ligne(s) de test d'une classe absente de l'apprentissage retirée(s).")
-        if config.positive not in classes and len(classes) == 2:
-            config.positive = classes[-1]
+        if positive not in classes and len(classes) == 2:
+            positive = classes[-1]
 
     column_steps = [s for s in steps
                     if not pp.OPERATIONS[s["op"]]["row"] and s["column"] != config.target]
-    return Dataset(X_train, X_test, y_train, y_test, classes, column_steps, notes)
+    return Dataset(X_train, X_test, y_train, y_test, classes, column_steps, notes, positive=positive)
 
 
 def preparation_steps(data):
@@ -196,20 +197,30 @@ def splitter(data, config):
     return KFold(folds, shuffle=True, random_state=config.seed)
 
 
+def _align_proba(pipeline, X, classes):
+    """Réaligne les probabilités selon l'ordre `classes` (gère une classe absente d'un pli)."""
+    proba = np.zeros((len(X), len(classes)))
+    raw = pipeline.predict_proba(X)
+    index = {label: i for i, label in enumerate(pipeline.classes_)}
+    for j, label in enumerate(classes):
+        if label in index:
+            proba[:, j] = raw[:, index[label]]
+    return proba
+
+
 def _evaluate(pipeline, X, y, task, classes, positive, prediction=None):
-    if prediction is None:
-        prediction = pipeline.predict(X)
     proba = None
     if task == CLASSIFICATION:
-        # Réaligne les probabilités si une classe manque dans un pli.
-        proba = np.zeros((len(X), len(classes)))
-        raw = pipeline.predict_proba(X)
-        for i, label in enumerate(pipeline.classes_):
-            proba[:, classes.index(label)] = raw[:, i]
+        proba = _align_proba(pipeline, X, classes)
+        # Cohérence stricte entre prédiction et argmax(proba) dans l'ordre `classes` en cas d'égalité.
+        prediction = np.asarray([classes[i] for i in np.argmax(proba, axis=1)], dtype=object)
+    elif prediction is None:
+        prediction = pipeline.predict(X)
     return prediction, proba, evaluation.metrics(task, y, prediction, proba, classes, positive)
 
 
 def train(algorithm, params, data, config, progress=None):
+    positive = data.positive if data.positive is not None else config.positive
     pipeline = Pipeline(preparation_steps(data) + algorithm.build(params, config.task, config.seed))
     scores = []
     start = time.perf_counter()
@@ -226,7 +237,7 @@ def train(algorithm, params, data, config, progress=None):
             continue
         model = clone(pipeline).fit(data.X_train.iloc[fit_index], y_fit)
         scores.append(_evaluate(model, data.X_train.iloc[check_index], data.y_train.iloc[check_index],
-                                config.task, data.classes, config.positive)[2])
+                                config.task, data.classes, positive)[2])
     if not scores:
         raise ValueError("Validation croisée impossible : aucun pli ne contient au moins 2 classes en apprentissage.")
     cv_time = time.perf_counter() - start
@@ -240,13 +251,13 @@ def train(algorithm, params, data, config, progress=None):
     prediction = pipeline.predict(data.X_test)
     predict_time = time.perf_counter() - start
     prediction, proba, test_metrics = _evaluate(
-        pipeline, data.X_test, data.y_test, config.task, data.classes, config.positive, prediction=prediction
+        pipeline, data.X_test, data.y_test, config.task, data.classes, positive, prediction=prediction
     )
     scores = pd.DataFrame(scores)
     return {
         "key": algorithm.key, "name": algorithm.name, "task": config.task, "params": dict(params),
         "target": config.target, "features": list(config.features), "classes": data.classes,
-        "positive": config.positive, "pipeline": pipeline, "metrics": test_metrics,
+        "positive": positive, "pipeline": pipeline, "metrics": test_metrics,
         "cv": pd.DataFrame({"Métrique": scores.columns, "Moyenne": scores.mean().values,
                             "Écart-type": scores.std(ddof=0).values}),
         "folds": len(scores), "fit_time": fit_time, "predict_time": predict_time, "cv_time": cv_time,
