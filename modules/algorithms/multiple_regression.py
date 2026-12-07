@@ -17,7 +17,7 @@ MAX_INFERENCE_FEATURES = 200
 class MultipleLinearEstimator(RegressorMixin, BaseEstimator):
     """Estimateur linéaire multiple compatible scikit-learn (OLS, Ridge L2, Lasso L1)."""
 
-    def __init__(self, method=OLS, alpha=1.0, seed=42):
+    def __init__(self, method=OLS, alpha=1.0, seed=20):
         self.method = method
         self.alpha = alpha
         self.seed = seed

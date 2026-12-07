@@ -89,13 +89,15 @@ if expanded:
     st.caption(f"Les colonnes {cols_text} apparaissent sous leur nom d'origine : "
                "leur encodage ou décomposition (one-hot, binaire, dates) est rejoué automatiquement à l'entraînement.")
 
-for key, value in (("w_test", 20), ("w_folds", 5), ("w_seed", 42), ("w_stratify", True),
+for key, value in (("w_test", 20), ("w_folds", 5), ("w_seed", 20), ("w_stratify", True),
                    ("w_max_rows", 50_000)):
     st.session_state.setdefault(key, value)
 a, b, c, d = st.columns(4)
 test_size = a.slider("Jeu de test (%)", 10, 50, key="w_test", disabled=busy, persist_state="session")
 folds = b.slider("Plis de validation croisée", 2, 10, key="w_folds", disabled=busy, persist_state="session")
-seed = c.number_input("Graine aléatoire", 0, 10_000, key="w_seed", disabled=busy, persist_state="session")
+seed = c.number_input("Graine aléatoire", 0, 10_000, key="w_seed", disabled=busy, persist_state="session",
+                      help="Fixe le hasard (découpage apprentissage/test, plis CV, poids initiaux) pour "
+                           "reproduire exactement les mêmes résultats d'une exécution à l'autre.")
 max_rows = d.number_input("Lignes maximales (0 = toutes)", 0, step=10_000, key="w_max_rows", disabled=busy, persist_state="session",
                           help="Un échantillon accélère les calculs sur les gros jeux de données.")
 

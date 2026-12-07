@@ -193,6 +193,8 @@ class AuditAlgorithmsAndPipelineTests(unittest.TestCase):
         at.session_state["version"] = "vw"
         at.switch_page("pages/4_modelisation.py").run()
         self.assertEqual(list(at.exception), [])
+        self.assertEqual(at.session_state["w_seed"], 20)
+        self.assertEqual(training.Config(target="y", features=["c0"], task=CLASSIFICATION).seed, 20)
         self.assertTrue(any("Variables explicatives (35 / 35" in e.label for e in at.expander))
 
 

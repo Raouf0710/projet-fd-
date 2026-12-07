@@ -53,7 +53,7 @@ class _BaseMLPMixin:
         max_iter=300,
         early_stopping=True,
         batch_size=256,
-        random_state=42,
+        random_state=20,
     ):
         self.hidden_layer_sizes = hidden_layer_sizes
         self.activation = activation

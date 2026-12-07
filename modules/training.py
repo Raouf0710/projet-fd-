@@ -21,7 +21,7 @@ class Config:
     features: list
     task: str
     test_size: float = 0.2
-    seed: int = 42
+    seed: int = 20
     stratify: bool = True
     folds: int = 5
     max_rows: int = 50_000
